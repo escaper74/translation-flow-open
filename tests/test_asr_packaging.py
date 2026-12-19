@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from translation_flow.asr import AsrPipeline, ToolPaths, conservative_fuse
 from translation_flow.packaging import MkvSoftSubtitlePackager
@@ -78,6 +79,20 @@ class ConservativeFusionTests(unittest.TestCase):
 
 
 class AsrPipelineTests(unittest.TestCase):
+    def test_auxiliary_progress_reports_only_spoken_position_and_is_optional(self):
+        from scripts.asr_fusion.transcribe_faster_whisper import collect_segments
+        segments = [SimpleNamespace(end=95.4, text="private"), SimpleNamespace(end=100.2, text="private")]
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "C.progress.json"
+            self.assertEqual(segments, collect_segments(iter(segments), path, 240.5))
+            notice = json.loads(path.read_text(encoding="utf8"))
+            self.assertEqual(95, notice["completed_units"])
+            self.assertEqual(241, notice["total_units"])
+            self.assertEqual("seconds", notice["unit"])
+            self.assertNotIn("private", str(notice))
+            self.assertEqual(segments, collect_segments(iter(segments), Path(raw) / "missing" / path.name, 240.5))
+            self.assertEqual(segments, collect_segments(iter(segments), None, 240.5))
+
     def test_cleaner_drops_all_unpresentable_intervals_and_records_reason(self) -> None:
         blocks = [
             Block(1, "00:00:01,000", "00:00:05,000", ["おはよう"]),
@@ -181,6 +196,35 @@ class AsrPipelineTests(unittest.TestCase):
                 path.write_text("test", encoding="utf-8")
         return ToolPaths(**names)
 
+    def test_model_exit_is_distinct_from_tool_configuration_and_out_of_space(self):
+        import errno
+        from translation_flow.asr import AsrProcessError
+        def fail(args, **options):
+            return _completed(args, stdout=args[-1], returncode=7)
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = AsrPipeline(self._tools(Path(tmp)), process_runner=fail)
+            for model in ("Whisper A", "Whisper C"):
+                with self.assertRaisesRegex(AsrProcessError, f"{model}.*退出码 7") as caught:
+                    pipeline._run_process(["fixture", "private transcript"], f"{model} transcription")
+                self.assertNotIn("private transcript", str(caught.exception))
+            with self.assertRaises(OSError) as caught:
+                pipeline._run_process(["fixture", "No space left on device"], "Whisper A transcription")
+            self.assertEqual(errno.ENOSPC, caught.exception.errno)
+            with self.assertRaises(RuntimeError) as caught:
+                pipeline._run_process(["fixture", "error"], "source duration probe")
+            self.assertNotIsInstance(caught.exception, AsrProcessError)
+
+    def test_serial_memory_retry_exhausted_does_not_trigger_a_fresh_parallel_attempt(self):
+        import errno
+        from translation_flow.asr import AsrProcessError
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = AsrPipeline(self._tools(Path(tmp)), process_runner=lambda args, **opts:
+                                   _completed(args, stdout="private transcript", returncode=errno.ENOMEM))
+            with self.assertRaisesRegex(RuntimeError, "单路.*内存") as caught:
+                pipeline._run_process(["fixture"], "Whisper A transcription")
+            self.assertNotIsInstance(caught.exception, AsrProcessError)
+            self.assertNotIn("private transcript", str(caught.exception))
+
     def test_a_exits_before_c_and_fusion_keeps_a_timeline(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -204,6 +248,8 @@ class AsrPipelineTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                 elif args[0] == str(tools.faster_python):
+                    Path(args[args.index("--progress-file") + 1]).write_text(json.dumps(
+                        {"unit": "seconds", "completed_units": 7, "total_units": 10}), encoding="utf-8")
                     Path(args[args.index("--output-srt") + 1]).write_text(
                         "1\n00:00:00,050 --> 00:00:00,950\nこんにちは。\n",
                         encoding="utf-8",
@@ -229,9 +275,13 @@ class AsrPipelineTests(unittest.TestCase):
                 return _completed(args)
 
             job_root = root / "中文任务"
+            events = []
             result, report = AsrPipeline(tools, process_runner=runner).run(
-                source, job_root
+                source, job_root, lambda name, **event: events.append((name, event))
             )
+            progress = [item for name, item in events if name == "stage_progress" and item["stage"] == "asr_c"]
+            self.assertEqual([("seconds", 7, 10)], [(p["unit"], p["completed_units"], p["total_units"]) for p in progress])
+            self.assertLess(progress[0]["overall_percent"], 42)
 
             a_position = next(i for i, call in enumerate(calls) if len(call) > 1 and call[1] == str(tools.transcribe_a))
             c_position = next(i for i, call in enumerate(calls) if call[0] == str(tools.faster_python))
@@ -480,6 +530,37 @@ class PackagingTests(unittest.TestCase):
                 source,
                 self._probe(subtitle=True, duration=32.1),
             )
+
+    def test_original_mux_exit_does_not_restart_recognition_or_translation(self):
+        import io
+        from unittest.mock import patch
+        from translation_flow.events import EventEmitter
+        from translation_flow.packaging import package_original
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / name for name in ("ffmpeg.exe", "ffprobe.exe", "src.mp4", "zh.srt", "out.mkv", "report.json")]
+            ffmpeg, ffprobe, source, subtitle, output, report = paths
+            for path in paths[:3]:
+                path.write_bytes(b"fixture")
+            write_srt(subtitle, [SubtitleCue(1, 0, 1000, "中文")])
+            calls = []
+            def execute(args, **kwargs):
+                if args[0] == str(ffprobe):
+                    return _completed(args, stdout=json.dumps(self._probe(subtitle=".candidate.mkv" in args[-1])))
+                if "-c:s" in args:
+                    calls.append(Path(args[-1]))
+                    if len(calls) == 1:
+                        return _completed(args, returncode=7)
+                    calls[-1].write_bytes(b"complete")
+                return _completed(args)
+            events = EventEmitter("job", root / "events.jsonl", io.StringIO())
+            packager = MkvSoftSubtitlePackager(ffmpeg, ffprobe, process_runner=execute)
+            with patch("time.sleep"):
+                package_original(packager, source, subtitle, output, report, events, lambda: False)
+            self.assertEqual(2, len(set(calls)))
+            self.assertEqual(b"complete", output.read_bytes())
+            trace = [json.loads(x) for x in events.events_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(["waiting", "finished"], [e["state"] for e in trace if e["event"] == "resource_retry"])
 
     def test_mux_maps_primary_video_all_audio_and_new_subtitle_then_checks_three_points(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

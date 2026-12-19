@@ -114,6 +114,7 @@ function Get-TaskCenterEntries([string]$OutputDirectory) {
                 $result = Read-TaskCenterJson $resultPath
 
                 $status = "未完成 / 可恢复"
+                $mp4RetrySource = ''
                 $failure = ""
                 $technicalPassed = $false
                 if ($null -ne $result) {
@@ -133,6 +134,9 @@ function Get-TaskCenterEntries([string]$OutputDirectory) {
                         $mp4Stage = Get-TaskCenterProperty $stages "mp4_delivery" $null
                         if ([string](Get-TaskCenterProperty $mp4Stage "status" "") -eq "failed") {
                             $status = "MKV 已通过 / MP4 失败"
+                            $sourceOutputs = Get-TaskCenterProperty $result 'outputs' $null
+                            $mkv = [string](Get-TaskCenterProperty $sourceOutputs 'final_mkv' '')
+                            if ([IO.File]::Exists($mkv)) { $mp4RetrySource = $mkv }
                             $failure = [string](Get-TaskCenterProperty $mp4Stage "error" "")
                         }
                     }
@@ -208,7 +212,8 @@ function Get-TaskCenterEntries([string]$OutputDirectory) {
                     OutputsText = (@($outputPaths | Select-Object -Unique) -join "`n")
                     RequestPath = $requestPath
                     OutputDirectory = $outputDir
-                    CanResume = [IO.File]::Exists($sourcePath) -and -not $cleaned
+                    Mp4RetrySource = $mp4RetrySource
+                    CanResume = [bool]$mp4RetrySource -or ([IO.File]::Exists($sourcePath) -and -not $cleaned)
                     SortTime = $updated
                 })
             }
@@ -318,6 +323,7 @@ function Get-TaskCenterResumeRequest([string]$RequestPath) {
         FullWorkflow = $full
         OutputTarget = $outputTarget
         ProfileId = [string](Get-TaskCenterProperty $request "profile_id" "")
+        Prompt = Get-TaskCenterProperty $request "prompt" $null
         ProviderId = [string](Get-TaskCenterProperty $provider "id" "")
         ProviderHost = [string](Get-TaskCenterProperty $provider "host" "")
         ProviderModel = [string](Get-TaskCenterProperty $provider "model" "")

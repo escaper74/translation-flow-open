@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import sys
 import threading
@@ -8,6 +9,14 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .contracts import SCHEMA_VERSION
+
+
+def failure_code(exc: BaseException, events_path: Path) -> str:
+    """Only attribute an identified full destination to this job's output drive."""
+    if isinstance(exc, OSError) and (exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112):
+        if not exc.filename or Path(exc.filename).anchor.casefold() == events_path.anchor.casefold():
+            return "DISK_FULL"
+    return type(exc).__name__
 
 
 class EventEmitter:
@@ -30,10 +39,17 @@ class EventEmitter:
     def _last_sequence(events_path: Path, job_id: str) -> int:
         if not events_path.is_file():
             return 0
-        for line in reversed(events_path.read_text(encoding="utf-8").splitlines()):
+        data = events_path.read_bytes()
+        if data and not data.endswith(b"\n"):
+            # Keep a torn write for diagnosis without joining it to the next event.
+            with events_path.open("ab") as handle:
+                handle.write(b"\n")
+        for line in reversed(data.splitlines()):
             try:
                 item = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(item, dict):
                 continue
             sequence = item.get("seq")
             if item.get("job_id") == job_id and isinstance(sequence, int) and sequence > 0:

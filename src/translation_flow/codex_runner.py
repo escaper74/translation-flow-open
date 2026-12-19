@@ -10,7 +10,7 @@ from typing import Any
 
 from .asr import load_completed_asr
 from .events import EventEmitter
-from .packaging import validate_completed_mkv as _validate_mkv
+from .packaging import package_original, validate_completed_mkv as _validate_mkv
 from .runner import _render_subtitle_review, _review_cell, _safe_stem, _write_json, _write_review_once
 from .srt import parse_srt, subtitle_digest, validate_timeline
 from .translation.codex_provider import CodexProvider, TranslationCancelled
@@ -243,9 +243,12 @@ def run_codex_translation(runner: Any) -> dict[str, Any]:
         _write_json(pointer_path, {"reviewed_srt": str(reviewed), "reviewed_sha256": subtitle_digest(japanese),
                                    "report_path": source_report["report_path"]})
         runner.events.emit("stage_completed", stage="source_review", overall_percent=48)
+        # Only video Codex calls opt into the extra lanes.
+        lanes = 4 if os.environ.get("TRANSLATION_FLOW_CODEX_LANES", "4") == "4" else 2
         report = runner.translator(reviewed, chinese, translation_path, runner.job_root / "translations",
                                     request.profile_id, provider, request.provider.model,
-                                    runner._translation_progress, concurrency=2)
+                                    runner._translation_progress, concurrency=lanes,
+                                    **({"profile_override": request.prompt} if request.prompt else {}))
     _check_cancelled(runner)
     chinese_cues = parse_srt(chinese)
     validate_timeline(japanese, chinese_cues)
@@ -257,8 +260,9 @@ def run_codex_translation(runner: Any) -> dict[str, Any]:
     reused = mkv.is_file()
     if not reused:
         tools = ToolPaths.from_root(runner.tool_root, runner.tool_root / "asr-lab", python=runner.python)
-        runner.packager_factory(tools.ffmpeg, tools.ffprobe, subtitle_title="Simplified Chinese · Codex").package(
-            request.input_video, chinese, mkv, technical_path, emit=runner.events)
+        packager = runner.packager_factory(tools.ffmpeg, tools.ffprobe, subtitle_title="Simplified Chinese · Codex")
+        package_original(packager, request.input_video, chinese, mkv, technical_path,
+                         runner.events, runner.cancel_requested)
     _validate_mkv(mkv, technical_path, request.input_video, chinese)
     runner.events.emit("artifact_ready", kind="final_mkv", path=str(mkv))
     completed = {"provider": "codex", "outputs": {"chinese_srt": str(chinese), "subtitle_review_md": str(review),

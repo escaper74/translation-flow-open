@@ -9,25 +9,35 @@ import time
 sys.path[:0] = [str(Path(__file__).resolve().parents[2] / "src"), str(Path(__file__).resolve().parents[2])]
 from translation_flow.events import EventEmitter
 from translation_flow.queue_cli import serve
+from translation_flow.process_tree import join_request_job, launch_request
 from translation_flow.task_queue import write_json
 
 
 def launch(row, key):
     env = dict(os.environ)
     env["QUEUE_TEST_KEY"] = key
-    return subprocess.Popen([sys.executable, __file__, "job", row["request_path"]],
-                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return launch_request([sys.executable, __file__, "job", row["request_path"]],
+                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def job(path):
+    join_request_job()
     root = path.parent
     payload = json.loads(path.read_text(encoding="utf-8"))
     emitter = EventEmitter(payload["job_id"], root / "events.jsonl")
     marker = root / "cancel.requested"
     marker.unlink(missing_ok=True)
     emitter.emit("job_started")
+    if payload["job_id"] == "local-crash":
+        checkpoint = root / "recognized.fixture"
+        with (root / "fixture.calls").open("a") as file:
+            file.write("start\n")
+            file.write("resume\n" if checkpoint.exists() else "recognize\n")
+        if not checkpoint.exists():
+            checkpoint.write_text("verified")
+            emitter.emit("stage_completed", stage="asr_a")
+            os._exit(7)
     if "fail" in payload["job_id"] and not (root / "failed.once").exists():
         (root / "failed.once").write_text("fixture")
         emitter.emit("job_failed", message="offline fixture failure")

@@ -246,10 +246,15 @@ class FullWorkflowTests(unittest.TestCase):
             mirror_output,
             cancelled=None,
             on_progress=None,
+            on_frame_progress=None,
+            on_memory_wait=None,
+            on_retry=None,
         ):
             calls.append("picture")
             if on_progress:
                 on_progress(0, 2)
+                if on_frame_progress:
+                    on_frame_progress(0, 2, 15016)
                 on_progress(1, 2)
                 on_progress(2, 2)
             self.assertTrue(confirm_gpu_ready)
@@ -393,12 +398,33 @@ class FullWorkflowTests(unittest.TestCase):
             runner.run()
             events = [json.loads(line) for line in runner.events.events_path.read_text(encoding="utf-8").splitlines()]
             progress = [e for e in events if e["event"] == "stage_progress" and e.get("stage") == "picture_workflow"]
-            self.assertEqual([(0, 2), (1, 2), (2, 2)],
-                             [(e["completed_units"], e["total_units"]) for e in progress])
+            self.assertEqual([(0, 2, None), (0, 2, 15016), (1, 2, None), (2, 2, None)],
+                             [(e["completed_units"], e["total_units"], e.get("processed_frames")) for e in progress])
             self.assertEqual("assembling", progress[-1]["phase"])
             self.assertTrue(all("overall_percent" not in e for e in progress))
             finished = next(e for e in events if e["event"] == "job_completed")
             self.assertGreater(finished["seq"], progress[-1]["seq"])
+
+    def test_parallel_picture_recovery_is_visible_without_a_new_translation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            calls = []
+            runner = self._runner(Path(raw), calls, [])
+            actual = runner.picture_runner
+            def picture(*args, **kwargs):
+                retry = kwargs.get("on_retry")
+                if retry:
+                    retry("第 1 段", "picture_process", 2)
+                    retry("第 1 段", "picture_process", 0)
+                return actual(*args, **kwargs)
+            runner.picture_runner = picture
+            runner.run()
+            events = [json.loads(line) for line in runner.events.events_path.read_text(encoding="utf-8").splitlines()]
+            waits = [item for item in events if item["event"] == "resource_retry"]
+            self.assertEqual(["waiting", "finished"], [e["state"] for e in waits])
+            self.assertEqual("第 1 段", waits[0]["step"])
+            self.assertEqual(1, sum(e["event"] == "stage_started" and e.get("stage") == "translation_flow"
+                                    for e in events))
+            self.assertEqual("job_completed", events[-1]["event"])
 
     def test_picture_report_accepts_small_rounding_but_rejects_content_loss(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -566,6 +592,25 @@ class FullWorkflowTests(unittest.TestCase):
             self.assertEqual(calls, ["picture"])
             self.assertTrue(result["stages"]["translation"]["reused"])
             self.assertTrue(result["stages"]["final_mux"]["reused"])
+            events = [json.loads(line) for line in second.events.events_path.read_text(encoding="utf-8").splitlines()]
+            start = max(e["seq"] for e in events if e["event"] == "job_started")
+            self.assertTrue(any(e["seq"] > start and e.get("stage") == "translation_flow"
+                                and e["event"] == "stage_completed" and e.get("resumed") for e in events))
+
+    def test_resume_never_reports_a_truncated_published_movie_as_complete(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, configs = Path(raw), []
+            runner = self._runner(root, [], configs)
+            runner.run()
+            config = configs[0]
+            report = json.loads(config.report_path.read_text(encoding="utf-8"))
+            report["publication_identity"] = {"video": {"size_bytes": 5}}
+            config.report_path.write_text(json.dumps(report), encoding="utf-8")
+            config.output.write_bytes(b"fi")
+            with self.assertRaisesRegex(ValueError, "成片.*大小"):
+                runner._run_or_reuse_final_mux(config)
+            self.assertEqual(b"fi", config.output.read_bytes())
+            self.assertEqual(1, len(configs))
 
     def test_tool_root_move_does_not_invalidate_full_workflow_identity(self):
         with tempfile.TemporaryDirectory() as raw:

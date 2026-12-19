@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -10,9 +11,12 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Mapping, Sequence
 
 from .media_input import check_media_input
@@ -56,6 +60,34 @@ def _json_write(path: Path, value: Mapping[str, Any]) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _progress_reader(path: Path, emit: Emit | None, stage: str, unit: str,
+                     start: int, span: int) -> Callable[[], None]:
+    """Read only a live display snapshot. Completion still requires the ASR checks."""
+    last_progress = None
+
+    def publish() -> None:
+        nonlocal last_progress
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(current, dict):
+            return
+        done, total = current.get("completed_units"), current.get("total_units")
+        if type(done) is not int or type(total) is not int or not 0 <= done <= total or total <= 0:
+            return
+        progress = {"completed_units": done, "total_units": total, "unit": unit,
+                    "phase": current.get("phase", "recognizing")}
+        if progress == last_progress:
+            return
+        last_progress = progress
+        _emit(emit, "stage_progress", stage=stage, **progress,
+              stage_percent=round(100 * done / total, 1),
+              overall_percent=round(start + span * done / total, 1))
+
+    return publish
 
 
 def load_completed_asr(source: Path, job_root: Path, emit: Emit | None = None, *,
@@ -329,6 +361,45 @@ def filter_repeated_c(
     }
 
 
+def _prefetch_speech(
+    tools: ToolPaths, source: Path, work_dir: Path, duration: float, cleanup: ExitStack,
+) -> Callable[[], Path | None] | None:
+    """Own a CPU-only child; a miss or failed preparation leaves normal C unchanged."""
+    script = tools.transcribe_a.with_name("prepare_whisper_c.py")
+    if not script.is_file():
+        return None
+    try:
+        folder = cleanup.enter_context(tempfile.TemporaryDirectory(
+            dir=work_dir, prefix="speech-", ignore_cleanup_errors=True))
+        target = Path(folder) / "speech.npz"
+        pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="c-audio"))
+        stop = Event()
+        # Register after pool entry: stop the owned process tree before joining.
+        cleanup.callback(stop.set)
+        future = pool.submit(
+            run_asr_process,
+            [str(tools.faster_python), str(script), "--duration", str(duration), str(source), str(target)],
+            cancelled=stop.is_set,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "HF_HUB_OFFLINE": "1",
+                 "HF_HUB_DISABLE_TELEMETRY": "1"},
+        )
+    except (OSError, RuntimeError):
+        return None
+
+    def prepared_path() -> Path | None:
+        if not future.done():
+            stop.set()
+            return None
+        try:
+            if future.result().returncode == 0 and target.is_file():
+                return target
+        except (OSError, RuntimeError, subprocess.SubprocessError, TranslationCancelled):
+            pass
+        return None
+
+    return prepared_path
+
+
 def _has_complete_c_transcription(directory: Path) -> bool:
     """The final transcription report and matching outputs prove C decoding ended."""
     try:
@@ -430,6 +501,10 @@ def conservative_fuse(
     return fused, matches
 
 
+class AsrProcessError(RuntimeError):
+    """A transcription child exited. Only the supervising queue may replay it."""
+
+
 class AsrPipeline:
     def __init__(
         self,
@@ -502,6 +577,16 @@ class AsrPipeline:
         check_cancelled(self.cancelled)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[-1000:]
+            if "no space left on device" in detail.lower() or "磁盘空间不足" in detail:
+                raise OSError(errno.ENOSPC, "识别过程磁盘空间不足")
+            if label == "Whisper A transcription" and result.returncode == errno.ENOMEM:
+                raise RuntimeError(
+                    "Whisper A 已改用单路重试，仍无法分配内存或显存。已保留完成的分块，"
+                    "请释放资源后继续原任务。"
+                )
+            if label in {"Whisper A transcription", "Whisper C transcription"}:
+                model = label.removesuffix(" transcription")
+                raise AsrProcessError(f"{model} 识别程序退出码 {result.returncode}，已保留识别进度")
             raise RuntimeError(f"{label} failed with exit code {result.returncode}: {detail}")
         return result
 
@@ -600,6 +685,13 @@ class AsrPipeline:
         *,
         cancelled: Callable[[], bool] | None = None,
     ) -> tuple[Path, dict[str, Any]]:
+        with ExitStack() as cleanup:
+            return self._run(source, job_root, emit, cancelled, cleanup)
+
+    def _run(
+        self, source: str | Path, job_root: str | Path, emit: Emit | None,
+        cancelled: Callable[[], bool] | None, cleanup: ExitStack,
+    ) -> tuple[Path, dict[str, Any]]:
         self.cancelled = cancelled or (lambda: False)
         check_cancelled(self.cancelled)
         source = Path(source).resolve()
@@ -636,7 +728,8 @@ class AsrPipeline:
             for directory in (a_dir, c_dir, fusion_dir)
             if directory.exists() and any(directory.iterdir())
         ]
-        if source_marker.is_file():
+        resuming = source_marker.is_file()
+        if resuming:
             marker = json.loads(source_marker.read_text(encoding="utf-8-sig"))
             first_audio = marker.get("asr_audio_selection") == "first"
             opening_enabled = marker.get("opening_timing_policy") == OPENING_TIMING_POLICY
@@ -687,27 +780,24 @@ class AsrPipeline:
         _json_write(progress_path, {"completed_units": 0,
                                    "total_units": math.ceil(duration / self.chunk_seconds),
                                    "unit": "segments", "phase": "preparing"})
-        last_progress = None
+        # Start after at least one real chunk, so the CPU helper can check
+        # headroom under A load. Never prefetch on resume or launch GPU C early.
+        prefetch = None
+        attempt = (
+            os.name == "nt" and self.process_runner is subprocess.run
+            and self.tools.asr_mode == "a_c" and first_audio and 1800 <= duration <= 14400
+            and not resuming and not any(a_work_dir.glob("chunk_*.srt"))
+            and os.environ.get("TRANSLATION_FLOW_PREFETCH_C", "1") == "1"
+        )
 
-        def publish_a_progress() -> None:
-            nonlocal last_progress
-            try:
-                current = json.loads(progress_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return
-            if not isinstance(current, dict):
-                return
-            done, total = current.get("completed_units"), current.get("total_units")
-            if type(done) is not int or type(total) is not int or not 0 <= done <= total or total <= 0:
-                return
-            progress = {"completed_units": done, "total_units": total, "unit": "segments",
-                        "phase": current.get("phase", "recognizing")}
-            if progress == last_progress:
-                return
-            last_progress = progress
-            _emit(emit, "stage_progress", stage="asr_a", **progress,
-                  stage_percent=round(100 * done / total, 1),
-                  overall_percent=round(3 + 21 * done / total, 1))
+        def progress(event, **payload):
+            nonlocal attempt, prefetch
+            if attempt and 0 < payload["completed_units"] < payload["total_units"]:
+                attempt = False
+                prefetch = _prefetch_speech(self.tools, source, a_work_dir, duration, cleanup)
+            _emit(emit, event, **payload)
+
+        publish_a_progress = _progress_reader(progress_path, progress, "asr_a", "segments", 3, 21)
 
         publish_a_progress()
         self._run_process(
@@ -833,10 +923,13 @@ class AsrPipeline:
             c_env["PATH"] = os.pathsep.join(map(str, runtime_dirs)) + os.pathsep + c_env.get("PATH", "")
         c_env.update({"HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"})
         if not reuse_c:
+            c_progress = c_dir / "C.progress.json"
+            speech = prefetch() if prefetch else None
             self._run_process(
                 [
                     str(self.tools.faster_python),
                     str(self.tools.transcribe_c),
+                    *(["--prepared-speech", str(speech)] if speech else []),
                     "--input",
                     str(source),
                     "--model",
@@ -851,6 +944,8 @@ class AsrPipeline:
                     str(c_dir / "C.txt"),
                     "--report",
                     str(c_dir / "C.transcription.json"),
+                    "--progress-file",
+                    str(c_progress),
                     "--device",
                     "cuda",
                     "--compute-type",
@@ -876,6 +971,7 @@ class AsrPipeline:
                 ],
                 "Whisper C transcription",
                 env=c_env,
+                on_poll=_progress_reader(c_progress, emit, "asr_c", "seconds", 26, 15),
             )
         self._run_process(
             [

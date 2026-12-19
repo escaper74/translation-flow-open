@@ -190,7 +190,7 @@ class VideoApiContractTests(unittest.TestCase):
                 JobRequest.from_mapping(payload(root, "deepseek", max_output_tokens=8192))
             self.assertFalse((root / "out").exists())
 
-    def test_six_video_requests_keep_full_workflow_calling_contract(self):
+    def test_video_requests_keep_full_workflow_calling_contract_for_all_providers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for name in API_PROVIDERS:
@@ -206,7 +206,25 @@ class VideoApiRunnerTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_six_video_backends_reach_real_shared_pipeline_without_network(self):
+    def test_custom_video_prompt_applies_only_to_translation_and_pins_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = payload(Path(temp))
+            settings["prompt"] = dict(style="base-new", context="ctx-new",
+                                      translation="translate-new", polish="polish-new")
+            request = JobRequest.from_mapping(settings)
+            harness = Harness("qwen")
+            harness.runner(request).run()
+            calls = [json.dumps(body) for url, body in harness.requests]
+            self.assertEqual(9, sum("base-new" in call for call in calls))
+            self.assertEqual(1, sum("ctx-new" in call for call in calls))
+            self.assertEqual(4, sum("translate-new" in call for call in calls))
+            self.assertEqual(4, sum("polish-new" in call for call in calls))
+            settings["prompt"]["translation"] = "new-version"
+            self.assertNotEqual(request.profile_id, JobRequest.from_mapping(settings).profile_id)
+            harness.runner(request, key="").run()
+            self.assertEqual(11, len(harness.requests))
+
+    def test_all_video_backends_reach_real_shared_pipeline_without_network(self):
         for name in API_PROVIDERS:
             with self.subTest(provider=name), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -403,20 +421,21 @@ class VideoApiFullCallerTests(unittest.TestCase):
         return runner, calls
 
     def test_full_caller_failure_then_keyless_reuses_completed_translation(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            harness = Harness("qwen")
-            runner, calls = self.full_runner(root, harness)
-            runner.picture_runner = mock.Mock(side_effect=RuntimeError("synthetic sibling failure"))
-            with self.assertRaisesRegex(RuntimeError, "sibling"):
-                runner.run()
-            api_calls = len(harness.requests)
-            resumed, calls = self.full_runner(root, harness, key="")
-            resumed.translation_runner_factory = mock.Mock(side_effect=AssertionError("translation must be reused"))
-            result = resumed.run()
-            self.assertTrue(result["stages"]["translation"]["reused"])
-            self.assertEqual(api_calls, len(harness.requests))
-            self.assertEqual(["picture", "final_mux"], calls)
+        for name in API_PROVIDERS[1:]:
+            with self.subTest(provider=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                harness = Harness(name)
+                runner, calls = self.full_runner(root, harness)
+                runner.picture_runner = mock.Mock(side_effect=RuntimeError("synthetic sibling failure"))
+                with self.assertRaisesRegex(RuntimeError, "sibling"):
+                    runner.run()
+                api_calls = len(harness.requests)
+                resumed, calls = self.full_runner(root, harness, key="")
+                resumed.translation_runner_factory = mock.Mock(side_effect=AssertionError("translation must be reused"))
+                result = resumed.run()
+                self.assertTrue(result["stages"]["translation"]["reused"])
+                self.assertEqual(api_calls, len(harness.requests))
+                self.assertEqual(["picture", "final_mux"], calls)
 
     def test_full_caller_manifest_covers_endpoint_and_output_cap(self):
         with tempfile.TemporaryDirectory() as temp:

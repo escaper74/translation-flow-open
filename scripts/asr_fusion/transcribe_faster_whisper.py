@@ -9,6 +9,7 @@ import json
 import math
 import re
 import time
+import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -273,6 +274,50 @@ def _fallback_word(segment: object) -> WordStamp | None:
     )
 
 
+def collect_segments(iterator, progress_file: Path | None, duration: float) -> list:
+    """Report the last spoken position on the original timeline, never the transcript."""
+    if progress_file is None:
+        return list(iterator)
+    segments = []
+    total = math.ceil(duration)
+    last = 0
+    next_update = 0.0
+    for segment in iterator:
+        segments.append(segment)
+        now = time.monotonic()
+        if now < next_update:
+            continue
+        position = min(int(segment.end), total)
+        if position <= last:
+            continue
+        next_update = now + 10
+        try:
+            # The parent ignores partial reads. A display failure must not lose recognition.
+            progress_file.write_text(json.dumps({
+                "unit": "seconds", "completed_units": position, "total_units": total,
+            }), encoding="utf-8")
+            last = position
+        except OSError:
+            continue
+    return segments
+
+
+def prepared_speech(path, options):
+    """Only a fresh successful CPU prefetch with identical VAD parameters is usable."""
+    if path is None:
+        return None
+    import numpy as np
+    try:
+        from faster_whisper.transcribe import restore_speech_timestamps
+        with np.load(path, allow_pickle=False) as data:
+            if any(data[key].item() != value for key, value in options.items()):
+                return None
+            chunks = [{"start": start, "end": end} for start, end in data["intervals"].tolist()]
+            return data["audio"], int(data["source_samples"]) / 16000, chunks, restore_speech_timestamps
+    except (OSError, ImportError, KeyError, ValueError, EOFError, zipfile.BadZipFile):
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Local faster-whisper transcription with deterministic SRT resegmentation."
@@ -284,6 +329,8 @@ def main() -> int:
     parser.add_argument("--output-srt", required=True, type=Path)
     parser.add_argument("--output-txt", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--progress-file", type=Path)
+    parser.add_argument("--prepared-speech", type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--compute-type", default="float16")
     parser.add_argument("--beam-size", type=int, default=5)
@@ -311,23 +358,29 @@ def main() -> int:
     # C is a candidate track: do not feed an earlier decoding mistake into
     # every following window of a long film.
     decoding = {"temperature": 0.0, "condition_on_previous_text": False}
+    vad = {
+        "threshold": args.vad_threshold,
+        "min_speech_duration_ms": args.min_speech_ms,
+        "min_silence_duration_ms": args.min_silence_ms,
+        "speech_pad_ms": args.speech_pad_ms,
+    }
+    prepared = prepared_speech(args.prepared_speech, vad)
     segment_iterator, info = model.transcribe(
-        str(args.input),
+        str(args.input) if prepared is None else prepared[0],
         language="ja",
         task="transcribe",
         beam_size=args.beam_size,
-        vad_filter=True,
-        vad_parameters={
-            "threshold": args.vad_threshold,
-            "min_speech_duration_ms": args.min_speech_ms,
-            "min_silence_duration_ms": args.min_silence_ms,
-            "speech_pad_ms": args.speech_pad_ms,
-        },
+        vad_filter=prepared is None,
+        vad_parameters=vad,
         word_timestamps=True,
         initial_prompt="Japanese spoken dialogue. Keep proper nouns and short utterances accurate.",
         **decoding,
     )
-    segments = list(segment_iterator)
+    if prepared is not None:
+        _, duration, chunks, restore = prepared
+        segment_iterator = restore(segment_iterator, chunks, 16000)
+        info.duration = duration
+    segments = collect_segments(segment_iterator, args.progress_file, info.duration)
     elapsed = time.perf_counter() - started
 
     model_cues: list[Cue] = []
@@ -408,6 +461,7 @@ def main() -> int:
 
     report = {
         "engine": "faster-whisper",
+        "speech_prepared_during_a": prepared is not None,
         "versions": {
             "faster-whisper": _version("faster-whisper"),
             "ctranslate2": _version("ctranslate2"),

@@ -22,6 +22,14 @@ class FatalProviderError(TranslationProviderError):
     pass
 
 
+class ProviderAuthenticationError(FatalProviderError):
+    """The service explicitly rejected this credential."""
+
+
+class ProviderQuotaExceeded(FatalProviderError):
+    """Account balance or spending quota, not a transient rate limit."""
+
+
 class RetryableProviderError(TranslationProviderError):
     pass
 
@@ -122,16 +130,27 @@ class DeepSeekProvider:
             with self._opener(request, timeout=self.timeout) as response:
                 response_payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            # The response body can include a credential or the user's subtitles.
+            if exc.code == 401:
+                raise ProviderAuthenticationError("DeepSeek 认证失败，请核对 API Key (401)") from None
+            if exc.code == 402:
+                raise ProviderQuotaExceeded("DeepSeek 账户余额不足 (402)") from None
             if exc.code not in (408, 429) and exc.code < 500:
-                raise FatalProviderError(
-                    f"DeepSeek rejected the request ({exc.code}): {body}"
-                ) from exc
-            raise RetryableProviderError(
-                f"DeepSeek HTTP request failed ({exc.code}): {body}"
-            ) from exc
+                raise FatalProviderError(f"DeepSeek rejected the request ({exc.code})") from None
+            failure = RetryableProviderError(f"DeepSeek HTTP request failed ({exc.code})")
+            delay = (exc.headers or {}).get("Retry-After", "")
+            try:
+                seconds = float(delay)
+            except (TypeError, ValueError):
+                seconds = 0
+            if seconds > 300:
+                raise FatalProviderError("DeepSeek 限流超过 5 分钟，请稍后继续") from None
+            failure.retry_after_seconds = seconds
+            raise failure from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-            raise RetryableProviderError(str(exc)) from exc
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise FatalProviderError("请求超时，可能已计费，请先核对用量再继续。") from None
+            raise RetryableProviderError("DeepSeek network request failed") from None
         except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
             raise RetryableProviderError("DeepSeek response envelope is invalid") from exc
         try:

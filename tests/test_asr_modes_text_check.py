@@ -18,8 +18,8 @@ from translation_flow.task_queue import request_info
 from translation_flow.translation.provider import DeepSeekProvider, FatalProviderError
 from translation_flow.translation.codex_provider import CodexProvider
 from translation_flow.translation.text_check import prepare_text_checked_source, validate_text_check
-import test_asr_packaging as asr_fixture
-import test_full_workflow as full_fixture
+from tests import test_asr_packaging as asr_fixture
+from tests import test_full_workflow as full_fixture
 from tests.test_codex_integration import AVAILABLE, FakeCodex, FakePackager, FakeTools
 from tests.test_video_api_translation import Harness, payload
 from tests.test_api_providers import Response, envelope

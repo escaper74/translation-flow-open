@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from translation_flow.events import EventEmitter
+from translation_flow.events import EventEmitter, failure_code
 from translation_flow.cancellation import check_cancelled, interrupts
 from translation_flow.translation.codex_provider import TranslationCancelled
 
@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         if emitter is not None:
             emitter.emit(
                 "job_failed",
-                error_code=type(exc).__name__,
+                error_code=failure_code(exc, args.request),
                 message=str(exc),
                 retryable=False,
                 recovery_hint=(

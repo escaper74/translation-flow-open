@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import errno
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,11 @@ class FinalMuxError(RuntimeError):
     """Raised when the final mux cannot safely produce a formal output."""
 
 
+class MuxProcessError(FinalMuxError):
+    retry_reason = "mux_process"
+    retry_seconds = 2
+
+
 @dataclass(frozen=True, slots=True)
 class FinalMuxConfig:
     processed_video: Path
@@ -48,6 +54,14 @@ class FinalMuxConfig:
     @property
     def report_path(self) -> Path:
         return self.work_dir / "final-mux.report.json"
+
+
+def validate_published_size(report: Mapping[str, Any], output: Path) -> None:
+    # Reports from older releases do not record byte counts.
+    stamp = report.get("publication_identity", {}).get("video", {})
+    size = output.stat().st_size
+    if not size or (stamp and stamp.get("size_bytes") != size):
+        raise ValueError("成片文件大小与验收记录不符，保留原文件，请核对成片和保存位置")
 
 
 def _milliseconds(value: Decimal) -> int:
@@ -156,9 +170,11 @@ class FinalMuxWorkflow:
         )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[-2000:]
-            raise FinalMuxError(
-                f"{label} failed with exit code {result.returncode}: {detail}"
-            )
+            if "no space left on device" in detail.lower() or "磁盘空间不足" in detail:
+                raise OSError(errno.ENOSPC, "磁盘空间不足，最终封装未能写入")
+            if label == "final mux":
+                raise MuxProcessError(f"封装程序退出码 {result.returncode}。{detail}")
+            raise FinalMuxError(f"{label} failed with exit code {result.returncode}: {detail}")
         return result
 
     def _probe(self, path: Path) -> dict[str, Any]:
@@ -219,7 +235,7 @@ class FinalMuxWorkflow:
             retry_failed = False
             if config.manifest_path.is_file():
                 prior = json.loads(config.manifest_path.read_text(encoding="utf-8"))
-                retry_failed = (prior.get("status") == "failed"
+                retry_failed = (prior.get("status") in {"planned", "failed", "technical_checks_passed"}
                                 and prior.get("output") == str(config.output.resolve())
                                 and prior.get("input_lineage") == {
                                     "processed_video": str(config.processed_video.resolve()),
@@ -596,7 +612,41 @@ class FinalMuxWorkflow:
             f"short decode at {position}s",
         )
 
+    @staticmethod
+    def _publication_identity(config: FinalMuxConfig, video: Path) -> dict[str, Any]:
+        # Windows preserves the file ID on a same-volume rename. Only use this
+        # evidence to finish publication of a report after successful validation.
+        def identity(path: Path):
+            stat = path.stat()
+            return {"volume": stat.st_dev, "file_id": stat.st_ino,
+                    "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+        return {
+            "output": str(config.output.resolve()),
+            "video": identity(video),
+            "inputs": {str(p.resolve()): identity(p)
+                       for p in (config.source_media, config.processed_video, config.chinese_srt) if p},
+            "start": str(Decimal(config.source_start_seconds).normalize()),
+            "seams": [str(Decimal(s).normalize()) for s in config.seam_positions_seconds],
+            "preserve_subtitles": config.preserve_source_subtitles,
+        }
+
+    def _restore_report(self, config: FinalMuxConfig) -> dict[str, Any]:
+        saved = json.loads(config.manifest_path.read_text(encoding="utf-8"))
+        checks = saved.get("technical_validation", {}).get("checks", {})
+        identity = self._publication_identity(config, config.output)
+        if (saved.get("status") != "technical_checks_passed" or not identity["video"]["file_id"]
+                or saved.get("publication_identity") != identity or not checks or not all(checks.values())):
+            raise FileExistsError("不能确认已有成片与验收记录一致，已保留原文件和任务进度")
+        report = {**saved, "recovered_report": True}
+        candidate = config.work_dir / f".{uuid.uuid4().hex}.candidate.json"
+        _json_write_atomic(candidate, report)
+        _publish_exclusive(candidate, config.report_path)
+        return report
+
     def run(self, config: FinalMuxConfig) -> dict[str, Any]:
+        if config.output.is_file() and config.manifest_path.is_file() and not config.report_path.exists():
+            return self._restore_report(config)
         prepared = self._prepare(config, for_run=True)
         public = {key: value for key, value in prepared.items() if not key.startswith("_")}
         config.work_dir.mkdir(parents=True, exist_ok=True)
@@ -612,7 +662,6 @@ class FinalMuxWorkflow:
             f".{config.report_path.name}.{uuid.uuid4().hex}.candidate.json"
         )
         output_published = False
-        report_published = False
         try:
             if config.chinese_srt is not None:
                 write_srt(config.shifted_srt, prepared["_shifted_cues"])
@@ -625,7 +674,7 @@ class FinalMuxWorkflow:
                     prepared["_processed_duration_decimal"],
                     candidate,
                 ),
-                "final MKV mux",
+                "final mux",
             )
             if not candidate.is_file():
                 raise FinalMuxError("FFmpeg reported success but produced no candidate MKV")
@@ -657,6 +706,7 @@ class FinalMuxWorkflow:
                 "human_review_status": "pending",
                 "human_acceptance": "pending",
                 "technical_validation": technical,
+                "publication_identity": self._publication_identity(config, candidate),
                 "video_audio_stream_copy": True,
                 "subtitle_text_modified": False,
             }
@@ -664,21 +714,18 @@ class FinalMuxWorkflow:
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
-            public["status"] = "technical_checks_passed"
-            _json_write_atomic(config.manifest_path, public)
+            _json_write_atomic(config.manifest_path, report)
 
             _publish_exclusive(candidate, config.output)
             output_published = True
             _publish_exclusive(report_candidate, config.report_path)
-            report_published = True
             return report
         except BaseException as exc:
             candidate.unlink(missing_ok=True)
             report_candidate.unlink(missing_ok=True)
             if output_published:
-                config.output.unlink(missing_ok=True)
-            if report_published:
-                config.report_path.unlink(missing_ok=True)
+                # The verified output is already visible. Keep its proof for resume.
+                raise
             failed = dict(public)
             failed.update(
                 {

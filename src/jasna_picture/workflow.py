@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import partial
 import json
 import math
 from pathlib import Path
 import subprocess
-from typing import Any, Iterable
+import time
+from typing import Any, Callable, Iterable
 from translation_flow.cancellation import check_cancelled
+from translation_flow.local_recovery import run_local_step
 
 from .plan import build_jasna_command
 from .runner import (
     ExperimentError,
+    PictureProcessError,
     _assert_close_duration,
     _assert_extracted_total,
     _decode_spots,
@@ -141,15 +146,28 @@ def required_engine_paths(jasna: Path) -> tuple[Path, ...]:
     return basic + (weights / YOLO_ENGINE_NAME,)
 
 
-def _first_output_line(command: list[str], label: str) -> str:
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-    )
+def _first_output_line(
+    command: list[str], label: str, *, timeouts: tuple[int, ...] = (20,)
+) -> str:
+    for timeout in timeouts:
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            break
+        except subprocess.TimeoutExpired:
+            # run() has already stopped and reaped this version probe.
+            continue
+    else:
+        raise ExperimentError(
+            f"{label} 版本检查超时（已尝试 {len(timeouts)} 次）。"
+            "请检查本地画面工具能否启动，再继续原任务。"
+        )
     output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
     if result.returncode != 0:
         raise ExperimentError(f"{label} 预检失败，退出码 {result.returncode}：\n{output}")
@@ -177,12 +195,12 @@ def _frozen_route() -> dict[str, Any]:
     }
 
 
-def preflight_workflow(config: PictureWorkflowConfig) -> dict[str, Any]:
-    _validate_config(config)
-    _require_file(config.source, "源片")
+class JasnaSetupError(ExperimentError):
+    """Failure confined to a specific Jasna installation and its engines."""
+
+
+def _check_jasna(config: PictureWorkflowConfig) -> tuple[str, list[dict[str, Any]]]:
     _require_file(config.jasna, "Jasna")
-    _require_file(config.ffmpeg, "ffmpeg")
-    _require_file(config.ffprobe, "ffprobe")
     _ensure_ascii_install_path(config.jasna)
 
     engine_records: list[dict[str, Any]] = []
@@ -193,11 +211,27 @@ def preflight_workflow(config: PictureWorkflowConfig) -> dict[str, Any]:
             raise ExperimentError(f"TensorRT 引擎为空：{engine}")
         engine_records.append({"path": str(engine), "size": size})
 
-    jasna_version = _first_output_line([str(config.jasna), "--version"], "Jasna")
+    # Jasna can take longer than the lightweight FFmpeg tools to cold-start.
+    # Retry only --version, never the media command or an incompatible version.
+    jasna_version = _first_output_line(
+        [str(config.jasna), "--version"], "Jasna", timeouts=(90, 30)
+    )
     if EXPECTED_JASNA_VERSION not in jasna_version:
         raise ExperimentError(
             f"workflow 固定为 Jasna {EXPECTED_JASNA_VERSION}，当前返回：{jasna_version!r}"
         )
+    return jasna_version, engine_records
+
+
+def preflight_workflow(config: PictureWorkflowConfig) -> dict[str, Any]:
+    _validate_config(config)
+    _require_file(config.source, "源片")
+    _require_file(config.ffmpeg, "ffmpeg")
+    _require_file(config.ffprobe, "ffprobe")
+    try:
+        jasna_version, engine_records = _check_jasna(config)
+    except (ExperimentError, OSError) as exc:
+        raise JasnaSetupError(str(exc)) from exc
     ffmpeg_version = _first_output_line([str(config.ffmpeg), "-version"], "ffmpeg")
     ffprobe_version = _first_output_line([str(config.ffprobe), "-version"], "ffprobe")
     source_probe = _probe(config.ffprobe, config.source)
@@ -315,35 +349,32 @@ def _next_log_path(logs_dir: Path, stem: str) -> Path:
         attempt += 1
 
 
-def _successful_streamed_log(
-    logs_dir: Path, stem: str, *, latest_only: bool = False
-) -> tuple[Path, float] | None:
-    candidates = sorted(
-        logs_dir.glob(f"{stem}*.log"),
-        key=lambda path: path.stat().st_mtime_ns,
-        reverse=True,
-    )
-    for path in (candidates[:1] if latest_only else candidates):
-        return_code: int | None = None
-        elapsed_seconds: float | None = None
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("return_code="):
-                try:
-                    return_code = int(line.split("=", 1)[1].split()[0])
-                except (IndexError, ValueError):
-                    return_code = None
-            elif line.startswith("elapsed_seconds="):
-                try:
-                    elapsed_seconds = float(line.split("=", 1)[1].split()[0])
-                except (IndexError, ValueError):
-                    elapsed_seconds = None
-        if (
-            return_code == 0
-            and elapsed_seconds is not None
-            and math.isfinite(elapsed_seconds)
-            and elapsed_seconds >= 0
-        ):
-            return path, elapsed_seconds
+def _successful_streamed_log(logs_dir: Path, stem: str) -> tuple[Path, float] | None:
+    # An earlier success must not certify a later crash's partial output.
+    path = max(logs_dir.glob(f"{stem}*.log"),
+               key=lambda p: (p.stat().st_mtime_ns, len(p.stem), p.stem), default=None)
+    if path is None:
+        return None
+    return_code: int | None = None
+    elapsed_seconds: float | None = None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("return_code="):
+            try:
+                return_code = int(line.split("=", 1)[1].split()[0])
+            except (IndexError, ValueError):
+                return_code = None
+        elif line.startswith("elapsed_seconds="):
+            try:
+                elapsed_seconds = float(line.split("=", 1)[1].split()[0])
+            except (IndexError, ValueError):
+                elapsed_seconds = None
+    if (
+        return_code == 0
+        and elapsed_seconds is not None
+        and math.isfinite(elapsed_seconds)
+        and elapsed_seconds >= 0
+    ):
+        return path, elapsed_seconds
     return None
 
 
@@ -426,13 +457,41 @@ def workflow_plan(config: PictureWorkflowConfig) -> dict[str, Any]:
 def _prepared_segment_record(config: PictureWorkflowConfig, path: Path) -> dict[str, Any]:
     if path.parent.resolve() != config.inputs_dir.resolve():
         raise ExperimentError(f"输入段不在当前 work_dir：{path}")
+    stat = path.stat()
     probe = _probe(config.ffprobe, path)
     stream = _video_stream(probe)
     return {
         "path": str(path),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
         "duration_seconds": _duration(probe),
         "stream_signature": list(_stream_signature(stream)),
     }
+
+
+def _check_prepared_input(path: Path, record: dict[str, Any]) -> None:
+    stat = path.stat()
+    if (str(path), stat.st_size, stat.st_mtime_ns) != (record["path"], record["size"], record["mtime_ns"]):
+        raise ExperimentError(f"切段检查后输入段已改变，不能继续使用原检查结果：{path}")
+
+
+def _same_cadence(rate_a, rate_b, seconds_a: float, seconds_b: float) -> bool:
+    # Compare the difference, not two separately rounded counts. A label-only
+    # change can put the two estimates on opposite sides of a rounding boundary.
+    try:
+        a, b = Fraction(rate_a), Fraction(rate_b)
+        span_a, span_b = Fraction(str(seconds_a)), Fraction(str(seconds_b))
+    except (ValueError, TypeError, ZeroDivisionError):
+        return False
+    return (a > 0 and b > 0
+            and abs(a - b) * max(span_a, span_b) < Fraction(1, 2)
+            and abs(span_a - span_b) * max(a, b) < 1)
+
+
+def _compatible_copy(left, right, seconds: float) -> bool:
+    if left[:4] != right[:4]:
+        return False
+    return left[4] == right[4] or _same_cadence(left[4], right[4], seconds, seconds)
 
 
 def _validate_prepared_segments(
@@ -452,7 +511,8 @@ def _validate_prepared_segments(
         )
     records = [_prepared_segment_record(config, path) for path in ordered]
     first_signature = records[0]["stream_signature"]
-    if any(record["stream_signature"] != first_signature for record in records[1:]):
+    if any(not _compatible_copy(first_signature, r["stream_signature"], expected_total_seconds)
+           for r in records[1:]):
         raise ExperimentError("流复制后的输入段视频参数不一致。")
     total = sum(float(record["duration_seconds"]) for record in records)
     if config.scope == "full":
@@ -549,7 +609,7 @@ def _source_video_origin(ffprobe: Path, source: Path) -> dict[str, Any]:
 
 
 def _successful_prepare_log(config: PictureWorkflowConfig) -> tuple[Path, float]:
-    evidence = _successful_streamed_log(config.logs_dir, "prepare", latest_only=True)
+    evidence = _successful_streamed_log(config.logs_dir, "prepare")
     if evidence is not None:
         return evidence
     raise ExperimentError(
@@ -632,6 +692,7 @@ def _prepare_segments(
         log_path,
         mirror_output=mirror_output,
         timeout_seconds=prepare_timeout,
+        output_progress=lambda: sum(p.stat().st_size for p in config.inputs_dir.glob("segment_*.mkv")),
     )
     actual = sorted(config.inputs_dir.glob("segment_*.mkv"))
     records = _validate_prepared_segments(config, actual, expected_total_seconds)
@@ -672,41 +733,77 @@ def _require_decoder(log_path: Path) -> str:
     )
 
 
+def _packet_timeline(ffprobe: Path, path: Path) -> tuple[Fraction, list[tuple[int, int]]]:
+    # HEVC B-frames may have a different decode order. Compare presentation
+    # order in the original integer time base, without decoding any frames.
+    try:
+        result = subprocess.run(
+            [str(ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "packet=pts,duration:stream=time_base", "-of", "json", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        if result.returncode or result.stderr.strip():
+            raise ExperimentError(f"ffprobe 无法核实段视频时间轴：{path}")
+        payload = json.loads(result.stdout)
+        time_base = Fraction(payload["streams"][0]["time_base"])
+        packets = sorted((p["pts"], p["duration"]) for p in payload["packets"])
+    except (OSError, subprocess.TimeoutExpired, KeyError, IndexError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ExperimentError(f"段视频时间轴信息不完整：{path}") from exc
+    if (time_base <= 0 or len(packets) < 2
+            or any(type(pts) is not int or type(ticks) is not int or ticks <= 0 for pts, ticks in packets)
+            or len({pts for pts, _ in packets}) != len(packets)):
+        raise ExperimentError(f"段视频时间轴无效：{path}")
+    return time_base, packets
+
+
+def _verify_segment_timing(
+    ffprobe: Path, prepared: dict[str, Any], output_path: Path,
+    output_rate: str | None, output_duration: float,
+) -> dict[str, Any]:
+    input_rate = prepared["stream_signature"][-1]
+    if not _same_cadence(input_rate, output_rate, prepared["duration_seconds"], output_duration):
+        raise ExperimentError(f"段输入输出时长或平均帧率不一致：{output_path}")
+    time_base, packets = _packet_timeline(ffprobe, Path(prepared["path"]))
+    if (time_base, packets) != _packet_timeline(ffprobe, output_path):
+        raise ExperimentError(f"段输入输出视频包数量、播放时间戳或持续时间不一致：{output_path}")
+    return {
+        "method": "equal_packet_timestamps_and_durations",
+        "input_avg_frame_rate": input_rate, "output_avg_frame_rate": output_rate,
+        "packet_count": len(packets), "time_base": str(time_base),
+    }
+
+
 def _validate_processed_pair(
     config: PictureWorkflowConfig,
-    input_path: Path,
+    prepared: dict[str, Any],
     output_path: Path,
 ) -> dict[str, Any]:
-    input_probe = _probe(config.ffprobe, input_path)
     output_probe = _probe(config.ffprobe, output_path)
-    input_stream = _video_stream(input_probe)
     output_stream = _video_stream(output_probe)
     if output_stream.get("codec_name") != EXPECTED_OUTPUT_CODEC:
         raise ExperimentError(
             f"Jasna 段输出不是 {EXPECTED_OUTPUT_CODEC}：{output_path}"
         )
-    input_shape = (
-        input_stream.get("width"),
-        input_stream.get("height"),
-        input_stream.get("avg_frame_rate"),
-    )
-    output_shape = (
-        output_stream.get("width"),
-        output_stream.get("height"),
-        output_stream.get("avg_frame_rate"),
-    )
-    if input_shape != output_shape:
-        raise ExperimentError(f"段输入输出分辨率或平均帧率不一致：{output_path}")
-    input_duration = _duration(input_probe)
+    _, width, height, _, avg_frame_rate = prepared["stream_signature"]
+    if (width, height) != (output_stream.get("width"), output_stream.get("height")):
+        raise ExperimentError(f"段输入输出分辨率不一致：{output_path}")
+    input_duration = prepared["duration_seconds"]
     output_duration = _duration(output_probe)
     _assert_close_duration(output_duration, input_duration, f"段输出 {output_path.name}")
-    return {
-        "input": str(input_path),
+    validation = {
+        "input": prepared["path"],
         "output": str(output_path),
         "input_duration_seconds": input_duration,
         "output_duration_seconds": output_duration,
         "output_stream": output_stream,
     }
+    output_rate = output_stream.get("avg_frame_rate")
+    if avg_frame_rate != output_rate:
+        # MKV nominal rates may round differently after encoding.
+        validation["frame_rate_evidence"] = _verify_segment_timing(
+            config.ffprobe, prepared, output_path, output_rate, output_duration,
+        )
+    return validation
 
 
 def _segment_paths(config: PictureWorkflowConfig, input_path: Path) -> tuple[Path, Path, Path]:
@@ -727,11 +824,14 @@ def _write_segment_report(
     reused: bool,
     recovered_working_file: bool,
     preserved_interrupted_file: Path | None = None,
+    first_progress_seconds: float | None = None,
 ) -> dict[str, Any]:
     report = {
         "status": "technical_checks_passed",
         **validation,
+        "output_size_bytes": Path(validation["output"]).stat().st_size,
         "elapsed_seconds": elapsed_seconds,
+        "first_progress_seconds": first_progress_seconds,
         "log": str(log_path) if log_path is not None else None,
         "decoder_backend": decoder_backend,
         "reused": reused,
@@ -750,13 +850,29 @@ def _process_segment(
     config: PictureWorkflowConfig,
     input_path: Path,
     *,
+    prepared: dict[str, Any] | None = None,
     mirror_output: bool = True,
     idle_gpu_threshold_percent: int = IDLE_GPU_THRESHOLD_PERCENT,
+    on_frame: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
+    # _prepare_segments probes every input again on resume. Only reuse this
+    # invocation's fresh measurements, never records from a saved report.
+    if prepared is None:
+        prepared = _prepared_segment_record(config, input_path)
+    _check_prepared_input(input_path, prepared)
     output, working, report_path = _segment_paths(config, input_path)
+    preserved_interrupted_file = None
+    report = _load_json(report_path, "segment report") if output.is_file() and report_path.is_file() else None
+    if report is not None:
+        # A truncated MKV can still report the original duration from its header.
+        size = report.get("output_size_bytes")
+        if (report.get("status") == "technical_checks_passed" and report.get("output") == str(output)
+                and report.get("input") == str(input_path) and type(size) is int and output.stat().st_size < size):
+            preserved_interrupted_file = _preserve_interrupted_path(output)
+            _preserve_interrupted_path(report_path)
     if output.exists():
-        validation = _validate_processed_pair(config, input_path, output)
-        if not report_path.exists():
+        validation = _validate_processed_pair(config, prepared, output)
+        if report is None:
             evidence = _successful_streamed_log(
                 config.logs_dir, f"process-{input_path.stem}"
             )
@@ -776,14 +892,12 @@ def _process_segment(
                 reused=True,
                 recovered_working_file=True,
             )
-        report = _load_json(report_path, "segment report")
         if report.get("status") != "technical_checks_passed":
             raise ExperimentError(f"完成段报告状态无效：{report_path}")
         if report.get("decoder_backend") not in DECODER_BACKENDS:
             raise ExperimentError(f"完成段报告缺少已知解码方式：{report_path}")
         return {**report, **validation, "reused": True}
 
-    preserved_interrupted_file: Path | None = None
     if working.exists():
         evidence = _successful_streamed_log(
             config.logs_dir, f"process-{input_path.stem}"
@@ -792,7 +906,7 @@ def _process_segment(
             log_path, elapsed = evidence
             try:
                 decoder_backend = _require_decoder(log_path)
-                validation = _validate_processed_pair(config, input_path, working)
+                validation = _validate_processed_pair(config, prepared, working)
             except ExperimentError:
                 pass
             else:
@@ -811,19 +925,24 @@ def _process_segment(
 
     config.restored_dir.mkdir(parents=True, exist_ok=True)
     config.reports_dir.mkdir(parents=True, exist_ok=True)
-    duration = _duration(_probe(config.ffprobe, input_path))
+    duration = prepared["duration_seconds"]
     timeout_seconds = max(180.0, duration * SEGMENT_TIMEOUT_REALTIME_FACTOR)
     log_path = _next_log_path(config.logs_dir, f"process-{input_path.stem}")
+    timing: dict[str, float] = {}
     elapsed = _run_streamed(
         build_jasna_command(config.jasna, input_path, working),
         log_path,
         mirror_output=mirror_output,
         timeout_seconds=timeout_seconds,
         progress_stall_seconds=SEGMENT_STALL_SECONDS,
+        output_progress=lambda: working.stat().st_size,
         idle_gpu_threshold_percent=idle_gpu_threshold_percent,
+        timing=timing,
+        on_frame=on_frame,
     )
     decoder_backend = _require_decoder(log_path)
-    validation = _validate_processed_pair(config, input_path, working)
+    _check_prepared_input(input_path, prepared)
+    validation = _validate_processed_pair(config, prepared, working)
     working.replace(output)
     validation["output"] = str(output)
     return _write_segment_report(
@@ -835,6 +954,7 @@ def _process_segment(
         reused=False,
         recovered_working_file=False,
         preserved_interrupted_file=preserved_interrupted_file,
+        first_progress_seconds=timing.get("first_progress_seconds"),
     )
 
 
@@ -870,10 +990,11 @@ def _validate_final(
         _stream_signature(report["output_stream"]) for report in segment_reports
     ]
     if not segment_signatures or any(
-        signature != segment_signatures[0] for signature in segment_signatures[1:]
+        not _compatible_copy(segment_signatures[0], signature, expected_total_seconds)
+        for signature in segment_signatures[1:]
     ):
         raise ExperimentError("待拼接段的视频编码参数不一致。")
-    if _stream_signature(final_stream) != segment_signatures[0]:
+    if not _compatible_copy(segment_signatures[0], _stream_signature(final_stream), expected_total_seconds):
         raise ExperimentError("拼接成品与完成段的视频编码参数不一致。")
 
     segment_durations = [
@@ -967,22 +1088,11 @@ def _concat_and_verify(
     verify_log = _next_log_path(config.logs_dir, "verify-final")
 
     if config.output.exists():
-        if not config.final_report_path.exists():
-            report = _validate_final(
-                config,
-                config.output,
-                segment_reports,
-                expected_total_seconds,
-                verify_log,
-                source_origin_seconds,
-            )
-            report["reused"] = True
-            report["recovered_working_file"] = True
-            _write_json(config.final_report_path, report)
-            return report
-        existing_report = _load_json(config.final_report_path, "workflow report")
-        if existing_report.get("status") != "technical_checks_passed":
-            raise ExperimentError(f"最终技术报告状态无效：{config.final_report_path}")
+        has_report = config.final_report_path.exists()
+        if has_report:
+            existing_report = _load_json(config.final_report_path, "workflow report")
+            if existing_report.get("status") != "technical_checks_passed":
+                raise ExperimentError(f"最终技术报告状态无效：{config.final_report_path}")
         report = _validate_final(
             config,
             config.output,
@@ -992,7 +1102,8 @@ def _concat_and_verify(
             source_origin_seconds,
         )
         report["reused"] = True
-        _write_json(config.final_report_path, report)
+        if not has_report:
+            report["recovered_working_file"] = True
         return report
 
     preserved_interrupted_file: Path | None = None
@@ -1013,7 +1124,6 @@ def _concat_and_verify(
             report["output"] = str(config.output)
             report["reused"] = True
             report["recovered_working_file"] = True
-            _write_json(config.final_report_path, report)
             return report
 
     _write_concat_manifest(config.concat_manifest_path, outputs)
@@ -1049,6 +1159,7 @@ def _concat_and_verify(
         concat_log,
         mirror_output=mirror_output,
         timeout_seconds=600.0,
+        output_progress=lambda: working.stat().st_size,
     )
     report = _validate_final(
         config,
@@ -1069,8 +1180,24 @@ def _concat_and_verify(
         if preserved_interrupted_file is not None
         else None
     )
-    _write_json(config.final_report_path, report)
     return report
+
+
+def _process_with_recovery(config, path, *, cancelled, on_wait=None, on_retry=None, **options):
+    # Re-enter working-file recovery for this segment only.
+    index = Path(path).stem.removeprefix("segment_")
+    label = f"第 {int(index) + 1} 段" if index.isdecimal() else "当前画面段"
+
+    def notify(step, reason, delay):
+        if on_retry:
+            on_retry(step, reason, delay)
+        elif on_wait and reason == "gpu_memory":
+            on_wait(delay)
+
+    return run_local_step(
+        partial(_process_segment, config, path, **options), label,
+        process_error=PictureProcessError, cancelled=cancelled, on_retry=notify,
+    )
 
 
 def run_picture_workflow(
@@ -1081,7 +1208,11 @@ def run_picture_workflow(
     mirror_output: bool = True,
     cancelled=None,
     on_progress=None,
+    on_frame_progress: Callable[[int, int, int], None] | None = None,
+    on_memory_wait: Callable[[int], None] | None = None,
+    on_retry: Callable[[str, str, int], None] | None = None,
 ) -> dict[str, Any]:
+    started = time.perf_counter()
     cancelled = cancelled or (lambda: False)
     check_cancelled(cancelled)
     gate_report = _require_gate(
@@ -1102,32 +1233,58 @@ def run_picture_workflow(
         if config.scope == "acceptance"
         else float(preflight["source_duration_seconds"])
     )
-    prepared_records, prepare_report = _prepare_segments(
-        config,
-        expected_total,
-        mirror_output=mirror_output,
+    preparing = time.perf_counter()
+    prepared_records, prepare_report = run_local_step(
+        partial(_prepare_segments, config, expected_total, mirror_output=mirror_output),
+        "切段", process_error=PictureProcessError, cancelled=cancelled, on_retry=on_retry,
     )
+    processing = time.perf_counter()
     segment_reports = []
     if on_progress and prepared_records:
         on_progress(0, len(prepared_records))
     for record in prepared_records:
         check_cancelled(cancelled)
-        segment_reports.append(_process_segment(
+        # The active segment is not a checkpoint until _process_segment returns.
+        on_frame = (partial(on_frame_progress, len(segment_reports), len(prepared_records))
+                    if on_frame_progress else None)
+        segment_reports.append(_process_with_recovery(
             config,
             Path(record["path"]),
+            cancelled=cancelled,
+            on_wait=on_memory_wait,
+            on_retry=on_retry,
+            prepared=record,
             mirror_output=mirror_output,
             idle_gpu_threshold_percent=idle_gpu_threshold_percent,
+            on_frame=on_frame,
         ))
         if on_progress:
             on_progress(len(segment_reports), len(prepared_records))
     check_cancelled(cancelled)
-    final_report = _concat_and_verify(
-        config,
-        segment_reports,
-        expected_total,
-        prepare_report.get("source_origin_seconds"),
-        mirror_output=mirror_output,
+    assembling = time.perf_counter()
+    final_report = run_local_step(
+        partial(_concat_and_verify, config, segment_reports, expected_total,
+                prepare_report.get("source_origin_seconds"), mirror_output=mirror_output),
+        "拼接", process_error=PictureProcessError, cancelled=cancelled, on_retry=on_retry,
     )
+    finished = time.perf_counter()
+    # Wall times measure this invocation only. Tool times are contained within
+    # their respective stages, even if old reports still have elapsed values.
+    processed = [s for s in segment_reports if not s["reused"]]
+    first_progress = [s.get("first_progress_seconds") for s in processed]
+    final_report["run_timing"] = {
+        "wall_seconds": finished - started,
+        "preflight_seconds": preparing - started,
+        "prepare_seconds": processing - preparing,
+        "extract_seconds": 0 if prepare_report.get("reused") else prepare_report.get("elapsed_seconds"),
+        "segments_seconds": assembling - processing,
+        "processed_segments": len(processed),
+        "reused_segments": len(segment_reports) - len(processed),
+        "jasna_seconds": sum(s["elapsed_seconds"] for s in processed),
+        "jasna_first_progress_seconds": sum(first_progress) if None not in first_progress else None,
+        "concat_and_verify_seconds": finished - assembling,
+        "concat_seconds": 0 if final_report.get("reused") else final_report.get("concat_elapsed_seconds"),
+    }
     origin_evidence = prepare_report.get("source_origin_evidence", {})
     if isinstance(origin_evidence, dict):
         final_report["informational_warnings"] = list(

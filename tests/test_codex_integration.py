@@ -375,8 +375,88 @@ class CodexAdapterTests(unittest.TestCase):
             process.terminate.assert_called_once()
             process.kill.assert_not_called()
 
+    def test_transport_numbers_are_not_login_or_access_decisions(self):
+        from translation_flow.translation.provider import RetryableProviderError, FatalProviderError
+        for detail in ("connection reset at 403 ms", "request 401 timed out", "disconnect 13:03:21.403Z",
+                       "upstream broke at offset 429", "403"):
+            with self.subTest(detail=detail):
+                error = CodexProvider._failure(detail)
+                self.assertIsInstance(error, RetryableProviderError)
+                self.assertNotIn("限流", str(error))
+        for detail in ("HTTP/2 403", "unexpected status 403", '{"status_code": 403}',
+                       '{"http_status":403}', '{"code":403}', "403 Forbidden", "insufficient_permissions", "access denied"):
+            with self.subTest(detail=detail):
+                self.assertIsInstance(CodexProvider._failure(detail), FatalProviderError)
+        self.assertIsInstance(CodexProvider._failure("HTTP/1.1 401"), CodexLoginRequired)
+        self.assertIn("限流", str(CodexProvider._failure("response status: 429")))
+
+    def test_ambiguous_network_error_can_retry_only_the_failed_call(self):
+        from translation_flow.translation.pipeline import retry_request
+        processes = []
+        class Process:
+            def __init__(self, command, **kwargs):
+                self.output = Path(command[command.index("--output-last-message") + 1])
+                self.returncode = 1 if not processes else 0
+                processes.append(self)
+            def communicate(self, **kwargs):
+                if self.returncode:
+                    return json.dumps({"type": "turn.failed", "error":
+                        {"message": "request 403 interrupted: private detail"}}), ""
+                self.output.write_text("valid reply", encoding="utf-8")
+                return json.dumps({"type": "turn.completed"}), ""
+        with tempfile.TemporaryDirectory() as raw:
+            provider = CodexProvider(audit_dir=raw, executable="codex.exe", process_factory=Process,
+                                     status_probe=lambda **_: AVAILABLE)
+            provider.wait_retry = lambda _: None
+            events = []
+            reply = retry_request(provider,
+                                  lambda: provider.chat([], model="cli-default", temperature=0),
+                                  retries=4, stage="translate_initial", progress_callback=events.append)
+            self.assertEqual(reply, "valid reply")
+            self.assertEqual(2, len(processes))
+            self.assertEqual(["waiting", "resuming"], [e["state"] for e in events])
+            self.assertNotIn("private", json.dumps(events))
+            self.assertEqual(1, len(list(Path(raw).glob("*.json"))))
+
+    def test_cli_failed_turn_has_a_safe_diagnostic_with_no_raw_detail(self):
+        from translation_flow.translation.provider import FatalProviderError
+        with tempfile.TemporaryDirectory() as raw:
+            process = Mock(returncode=7)
+            process.communicate.return_value = (json.dumps({"type":"turn.failed",
+                "error":{"status":403, "message":"private content"}}), "private stderr")
+            provider = CodexProvider(audit_dir=raw, executable="codex.exe",
+                                     process_factory=lambda *a, **kw: process, status_probe=lambda **_: AVAILABLE)
+            with self.assertRaises(FatalProviderError) as caught:
+                provider.chat([], model="cli-default", temperature=0)
+            self.assertIn("403", str(caught.exception))
+            self.assertIn("退出码 7", str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+            self.assertFalse(list(Path(raw).glob("*.json")))
+
+    def test_cli_reconnect_before_a_completed_turn_does_not_resend_valid_text(self):
+        class Process:
+            returncode = 0
+            def __init__(self, command, **kwargs):
+                self.output = Path(command[command.index("--output-last-message") + 1])
+            def communicate(self, **kwargs):
+                self.output.write_text("finished", encoding="utf-8")
+                return '\n'.join(map(json.dumps, [
+                    {"type": "error", "message": "Reconnecting... 1/5"},
+                    {"type": "turn.completed"},
+                ])), ""
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = CodexProvider(audit_dir=tmp, executable="codex.exe", process_factory=Process,
+                                     status_probe=lambda **_: AVAILABLE)
+            self.assertEqual("finished", provider.chat([], model="cli-default", temperature=0))
+            self.assertEqual(1, len(list(Path(tmp).glob("*.json"))))
+
     def test_auth_and_quota_are_fatal_without_paid_fallback(self):
+        from translation_flow.translation.provider import FatalProviderError, RetryableProviderError
         self.assertIsInstance(CodexProvider._failure("401 authentication failed"), CodexLoginRequired)
+        self.assertIs(type(CodexProvider._failure("HTTP 403 model unavailable")), FatalProviderError)
+        self.assertIsInstance(CodexProvider._failure("429 rate limit reached"), RetryableProviderError)
+        self.assertIs(type(CodexProvider._failure("could not query quota")), FatalProviderError)
+        self.assertIs(type(CodexProvider._failure("login status timed out")), FatalProviderError)
         self.assertIsInstance(CodexProvider._failure("usage limit reached"), CodexQuotaExceeded)
 
 

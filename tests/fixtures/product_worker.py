@@ -26,6 +26,7 @@ def main():
     parser.add_argument('--tool-root', type=Path, required=True)
     parser.add_argument('--stop-after-work', action='store_true')
     parser.add_argument('--fail-translation', action='store_true')
+    parser.add_argument('--lose-login-after-draft', action='store_true')
     args = parser.parse_args()
     job = args.request.parent
     audit = job.parent.parent / 'fixture-model-calls.jsonl'
@@ -37,16 +38,28 @@ def main():
             handle.write(json.dumps({'simulated': kind}) + '\n')
 
     class Asr(FakeAsr):
+        def __init__(self, tools):
+            self.a_model_id = tools.a_model_id
+
         def run(self, source, root, emit, *, cancelled=None):
             record('asr')
-            return super().run(source, root, emit)
+            fused, report = super().run(source, root, emit, cancelled=cancelled)
+            report['a_model'] = self.a_model_id
+            Path(report['report_path']).write_text(json.dumps(report), encoding='utf-8')
+            return fused, report
 
     class Model(FakeCodex):
         def chat(self, *a, **kw):
             if args.fail_translation:
                 from translation_flow.translation.codex_provider import CodexQuotaExceeded
                 raise CodexQuotaExceeded('simulated quota interruption')
+            if args.lose_login_after_draft and kw.get("json_output") and getattr(self, "draft_saved", False):
+                from translation_flow.translation.codex_provider import CodexLoginRequired
+                record('rejected')
+                raise CodexLoginRequired("simulated login expiry")
             result = super().chat(*a, **kw)
+            if kw.get("json_output"):
+                self.draft_saved = True
             record('translation')
             if args.stop_after_work and len(self.calls) == 2:
                 (job / 'cancel.requested').write_text('stop', encoding='utf-8')
@@ -81,7 +94,9 @@ def main():
     def translation(*a, **kw):
         return TranslationFlowRunner(*a, **kw, asr_factory=Asr, codex_provider_factory=Model)
 
-    with patch('translation_flow.cli.TranslationFlowRunner', side_effect=translation), \
+    # This worker substitutes the ASR engine. Only its real media tools are required.
+    with patch('translation_flow.runner.ToolPaths.required_paths', lambda t: (t.python, t.ffmpeg, t.ffprobe)), \
+         patch('translation_flow.cli.TranslationFlowRunner', side_effect=translation), \
          patch('full_workflow.cli.FullWorkflowRunner', side_effect=lambda *a, **kw: FullWorkflowRunner(
              *a, **kw, translation_runner_factory=translation, picture_runner=picture)), \
          patch('full_workflow.picture_cli.PictureRunner', side_effect=lambda *a, **kw: PictureRunner(

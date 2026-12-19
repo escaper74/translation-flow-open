@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, *, progress_callback=None, cancelled=None,
-         log=None) -> int:
+         log=None, profile_override: TranslationProfile | None = None) -> int:
     log = log or print
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -103,8 +103,7 @@ def main(argv: list[str] | None = None, *, progress_callback=None, cancelled=Non
         if not api_key:
             parser.error("Missing API key. Set SUBTITLE_API_KEY for this process.")
 
-    profile_id = args.profile or "normal"
-    profile_override = None
+    profile_id = profile_override.profile_id if profile_override else (args.profile or "normal")
     if args.style_instruction.strip():
         style = args.style_instruction.strip()
         style_hash = hashlib.sha256(style.encode("utf-8")).hexdigest()[:16]

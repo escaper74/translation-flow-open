@@ -12,7 +12,8 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from translation_flow.srt import (
 )
 
 from .profiles import TranslationProfile, get_profile
-from .provider import FatalProviderError, TranslationProvider
+from .provider import RetryableProviderError, TranslationProvider
 
 
 KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff65-\uff9f]")
@@ -180,6 +181,47 @@ def _check_cancelled(provider: TranslationProvider) -> None:
         check()
 
 
+def retry_request(provider, call, *, retries: int, stage: str, progress_callback: ProgressCallback | None):
+    """One retry budget. Never mistake a disk error or cancellation for a service error."""
+    if retries <= 0:
+        raise ValueError("retries must be positive")
+    for attempt in range(1, retries + 1):
+        _check_cancelled(provider)
+        try:
+            return call()
+        except RetryableProviderError as exc:
+            if attempt == retries:
+                raise ProviderAttemptsExhausted(
+                    f"provider call failed after {retries} attempts: {exc}"
+                ) from exc
+            delay = min(2**attempt, 8)
+            retry_after = getattr(exc, "retry_after_seconds", None)
+            if isinstance(retry_after, (int, float)) and math.isfinite(retry_after) and 0 <= retry_after <= 300:
+                delay = max(delay, retry_after)
+            message = str(exc).lower()
+            reason = ("rate_limit" if any(t in message for t in ("429", "rate limit", "限流"))
+                      else "network" if any(t in message for t in ("network", "连接", "网络"))
+                      else "service")
+        # Two concurrent batches may have different wait times. Public events
+        # carry no provider response, key, prompt, filename or subtitle text.
+        retry_id = uuid.uuid4().hex[:12]
+        _emit(progress_callback, "provider_retry", state="waiting", retry_id=retry_id,
+              stage=stage, reason=reason, delay_seconds=delay, attempt=attempt, max_attempts=retries)
+        wait_retry = getattr(provider, "wait_retry", None)
+        if callable(wait_retry):
+            wait_retry(delay)
+        elif callable(getattr(provider, "check_cancelled", None)):
+            while delay > 0:
+                _check_cancelled(provider)
+                interval = min(delay, 0.5)
+                time.sleep(interval)
+                delay -= interval
+        else:
+            time.sleep(delay)
+        _check_cancelled(provider)
+        _emit(progress_callback, "provider_retry", state="resuming", retry_id=retry_id, stage=stage)
+
+
 def _chat_with_retries(
     provider: TranslationProvider,
     messages: list[dict[str, str]],
@@ -188,35 +230,12 @@ def _chat_with_retries(
     temperature: float,
     retries: int,
     json_output: bool = False,
+    stage: str = "context",
+    progress_callback: ProgressCallback | None = None,
 ) -> str:
-    if retries <= 0:
-        raise ValueError("retries must be positive")
-    last_error: Exception | None = None
-    for attempt in range(1, retries + 1):
-        _check_cancelled(provider)
-        try:
-            return provider.chat(
-                messages,
-                model=model,
-                temperature=temperature,
-                json_output=json_output,
-            )
-        except FatalProviderError:
-            raise
-        except Exception as exc:
-            last_error = exc
-            if attempt < retries:
-                delay = min(2**attempt, 8)
-                retry_after = getattr(exc, "retry_after_seconds", None)
-                if isinstance(retry_after, (int, float)) and math.isfinite(retry_after) and 0 <= retry_after <= 300:
-                    delay = max(delay, retry_after)
-                wait = getattr(provider, "wait_retry", None)
-                if callable(wait):
-                    wait(delay)
-                else:
-                    time.sleep(delay)
-    raise ProviderAttemptsExhausted(
-        f"provider call failed after {retries} attempts: {last_error}"
+    return retry_request(
+        provider, lambda: provider.chat(messages, model=model, temperature=temperature, json_output=json_output),
+        retries=retries, stage=stage, progress_callback=progress_callback,
     )
 
 
@@ -234,7 +253,7 @@ def _context_messages(
         },
         {
             "role": "user",
-            "content": f"翻译风格：{profile.style_instruction}\n\n本段完整字幕：\n{source}",
+            "content": f"翻译风格：{profile.instruction('context')}\n\n本段完整字幕：\n{source}",
         },
     ]
 
@@ -250,8 +269,36 @@ def _merge_context_messages(
             "role": "system",
             "content": "合并分段语境表，消除重复并统一人物称呼和术语。输出紧凑的简体中文。",
         },
-        {"role": "user", "content": f"翻译风格：{profile.style_instruction}\n\n{joined}"},
+        {"role": "user", "content": f"翻译风格：{profile.instruction('context')}\n\n{joined}"},
     ]
+
+
+def _collect_context_summaries(
+    count: int, concurrency: int, summarize: Callable[[int], str],
+    progress_callback: ProgressCallback | None,
+) -> list[str]:
+    numbers = iter(range(1, count + 1))
+    summaries: dict[int, str] = {}
+
+    def record(number: int, summary: str) -> None:
+        summaries[number] = summary
+        _emit(progress_callback, "context_chunk_completed", current=len(summaries), total=count)
+
+    if concurrency == 1 or count <= 1:
+        for number in numbers:
+            record(number, summarize(number))
+    else:
+        with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="subtitle-context") as pool:
+            pending = {pool.submit(summarize, n): n for n in islice(numbers, concurrency)}
+            while pending:
+                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    record(pending.pop(future), future.result())
+                # Submit replacements only after all observed results succeeded.
+                for number in islice(numbers, len(finished)):
+                    pending[pool.submit(summarize, number)] = number
+
+    return [summaries[number] for number in range(1, count + 1)]
 
 
 def build_full_context(
@@ -265,8 +312,11 @@ def build_full_context(
     retries: int,
     force: bool,
     progress_callback: ProgressCallback | None,
+    concurrency: int = 1,
 ) -> str:
     _check_cancelled(provider)
+    if concurrency not in (1, 2):
+        raise ValueError("translation concurrency currently supports only 1 or 2")
     final_path = cache_dir / "context" / "global.txt"
     if final_path.exists() and not force:
         cached_context = final_path.read_text(encoding="utf-8").strip()
@@ -274,9 +324,10 @@ def build_full_context(
             raise TranslationPipelineError(f"empty context cache: {final_path}")
         return cached_context
     chunks = context_chunks(cues, context_chars)
-    summaries: list[str] = []
-    for number, chunk in enumerate(chunks, start=1):
+
+    def summarize(number: int) -> str:
         _check_cancelled(provider)
+        chunk = chunks[number - 1]
         chunk_path = cache_dir / "context" / f"chunk_{number:04d}.txt"
         if chunk_path.exists() and not force:
             summary = chunk_path.read_text(encoding="utf-8").strip()
@@ -286,6 +337,7 @@ def build_full_context(
             summary = _chat_with_retries(
                 provider,
                 _context_messages(chunk, profile),
+                progress_callback=progress_callback,
                 model=model,
                 temperature=0.1,
                 retries=retries,
@@ -293,11 +345,14 @@ def build_full_context(
             if not summary:
                 raise TranslationPipelineError(f"context chunk {number} returned empty text")
             _write_text_atomic(chunk_path, summary)
-        summaries.append(summary)
-        _emit(progress_callback, "context_chunk_completed", current=number, total=len(chunks))
+        return summary
+
+    summaries = _collect_context_summaries(len(chunks), concurrency, summarize, progress_callback)
+    _check_cancelled(provider)
     context = summaries[0] if len(summaries) == 1 else _chat_with_retries(
         provider,
         _merge_context_messages(summaries, profile),
+        progress_callback=progress_callback,
         model=model,
         temperature=0.1,
         retries=retries,
@@ -322,7 +377,7 @@ def _translation_messages(
             "content": (
                 "你是日语到简体中文字幕译者。忠实、自然、简洁，不解释、不删减、不说教。"
                 "只返回合法 JSON：{\"items\":[{\"id\":1,\"text\":\"...\"}]}。"
-                f"翻译风格：{profile.style_instruction}"
+                f"翻译风格：{profile.instruction('translation')}"
             ),
         },
         {
@@ -359,7 +414,7 @@ def _polish_messages(
                 "对照日文润色简体中文字幕，修正错译、直译腔、称呼不一致和过长表达。"
                 "不解释，只返回合法 JSON：{\"items\":[{\"id\":1,\"text\":\"...\"}]}。"
                 "每项只能用原 ID 和 text 字段承载润色后的中文，不要返回 ja、zh、polished 等其他字段名。"
-                f"翻译风格：{profile.style_instruction}"
+                f"翻译风格：{profile.instruction('polish')}"
             ),
         },
         {
@@ -377,12 +432,12 @@ def _polish_messages(
 def _neighbor_cues(
     all_cues: Sequence[SubtitleCue],
     batch: Sequence[SubtitleCue],
+    positions: dict[int, int],
     *,
     per_side: int = NEIGHBOR_CUES_PER_SIDE,
 ) -> list[SubtitleCue]:
     if not batch or per_side <= 0:
         return []
-    positions = {cue.index: position for position, cue in enumerate(all_cues)}
     try:
         batch_positions = [positions[cue.index] for cue in batch]
     except KeyError as exc:
@@ -422,7 +477,7 @@ def _repair_messages(
                 "定点修复仍含日文假名的中文字幕。邻句只供理解，只输出目标 ID 的纯简体中文。"
                 "只返回合法 JSON：{\"items\":[{\"id\":1,\"text\":\"...\"}]}。"
                 "每项只能用原 ID 和 text 字段承载修复后的中文，不要返回 ja、current_zh、repaired 等其他字段名。"
-                f"翻译风格：{profile.style_instruction}"
+                f"翻译风格：{profile.instruction('polish')}"
             ),
         },
         {
@@ -525,40 +580,30 @@ def _run_batch_resilient(
     model: str,
     temperature: float,
     retries: int,
-    force: bool,
+    phase_cache: dict[int, str],
     messages_factory: Callable[[Sequence[SubtitleCue]], list[dict[str, str]]],
+    progress_callback: ProgressCallback | None = None,
 ) -> dict[int, str]:
     _check_cancelled(provider)
     expected_ids = [cue.index for cue in batch]
-    cached = {} if force else _load_cached_cover(cache_dir, phase, expected_ids)
-    if len(cached) == len(expected_ids):
-        return {item_id: cached[item_id] for item_id in expected_ids}
-    if cached:
-        result = dict(cached)
-        for group in _missing_groups(batch, cached):
-            result.update(
-                _run_batch_resilient(
-                    group,
-                    phase=phase,
-                    cache_dir=cache_dir,
-                    provider=provider,
-                    model=model,
-                    temperature=temperature,
-                    retries=retries,
-                    force=force,
-                    messages_factory=messages_factory,
-                )
-            )
-        return {item_id: result[item_id] for item_id in expected_ids}
-    try:
-        content = _chat_with_retries(
-            provider,
-            messages_factory(batch),
-            model=model,
-            temperature=temperature,
-            retries=retries,
-            json_output=True,
+    def run_missing(subset):
+        return _run_batch_resilient(
+            subset, phase=phase, cache_dir=cache_dir, provider=provider, model=model,
+            temperature=temperature, retries=retries, phase_cache={},
+            messages_factory=messages_factory, progress_callback=progress_callback,
         )
+
+    cached = {i: phase_cache[i] for i in expected_ids if i in phase_cache}
+    if cached:
+        for group in _missing_groups(batch, cached):
+            cached.update(run_missing(group))
+        return {i: cached[i] for i in expected_ids}
+    content = _chat_with_retries(
+        provider, messages_factory(batch), model=model, temperature=temperature,
+        retries=retries, json_output=True, progress_callback=progress_callback,
+        stage="translate_initial" if phase == "translate" else phase,
+    )
+    try:
         phase_text_keys: tuple[str, ...]
         if phase == "polish":
             # V4 may mirror the input field name when a prompt is underspecified.
@@ -588,40 +633,13 @@ def _run_batch_resilient(
         result = parse_item_response(content, expected_ids, text_keys=phase_text_keys)
         if any(not text for text in result.values()):
             raise ValueError("provider returned empty subtitle text")
-    except (FatalProviderError, ProviderAttemptsExhausted):
-        raise
-    except Exception as exc:
+    except (TypeError, ValueError, KeyError) as exc:
         if len(batch) <= 1:
-            if isinstance(exc, TranslationPipelineError):
-                raise
             raise TranslationPipelineError(
                 f"{phase} cue #{batch[0].index} failed: {exc}"
             ) from exc
         midpoint = len(batch) // 2
-        left = _run_batch_resilient(
-            batch[:midpoint],
-            phase=phase,
-            cache_dir=cache_dir,
-            provider=provider,
-            model=model,
-            temperature=temperature,
-            retries=retries,
-            force=force,
-            messages_factory=messages_factory,
-        )
-        right = _run_batch_resilient(
-            batch[midpoint:],
-            phase=phase,
-            cache_dir=cache_dir,
-            provider=provider,
-            model=model,
-            temperature=temperature,
-            retries=retries,
-            force=force,
-            messages_factory=messages_factory,
-        )
-        left.update(right)
-        return left
+        return run_missing(batch[:midpoint]) | run_missing(batch[midpoint:])
     cache_path = _cache_path(cache_dir, phase, batch)
     try:
         if provider.provider_id == "codex":
@@ -644,24 +662,31 @@ def split_fixed_contiguous_lanes(
 ) -> list[list[tuple[int, Sequence[SubtitleCue]]]]:
     """Assign fixed chronological ranges; workers never take from another range."""
 
-    if concurrency not in (1, 2):
-        raise ValueError("translation concurrency currently supports only 1 or 2")
-    indexed = [(number, batch) for number, batch in enumerate(batches, start=1)]
+    if concurrency not in (1, 2, 4):
+        raise ValueError("translation concurrency must be 1, 2 or 4")
+    indexed = list(enumerate(batches, start=1))
     if concurrency == 1 or len(indexed) <= 1:
         return [indexed]
 
-    weights = [_batch_weight(batch) for _, batch in indexed]
-    total = sum(weights)
-    running = 0
-    best_split = 1
-    best_difference: int | None = None
-    for split in range(1, len(indexed)):
-        running += weights[split - 1]
-        difference = abs(total - 2 * running)
-        if best_difference is None or difference < best_difference:
-            best_split = split
-            best_difference = difference
-    return [indexed[:best_split], indexed[best_split:]]
+    def bisect(lane, minimum):
+        weights = [_batch_weight(batch) for _, batch in lane]
+        total = sum(weights)
+        running = 0
+        best_split = minimum
+        best_difference = None
+        for split in range(1, len(lane) - minimum + 1):
+            running += weights[split - 1]
+            difference = abs(total - 2 * running)
+            if split >= minimum and (best_difference is None or difference < best_difference):
+                best_split = split
+                best_difference = difference
+        return [lane[:best_split], lane[best_split:]]
+
+    # Keep the two original ranges on short inputs. For four lanes reserve
+    # at least two whole batches on either side before splitting each half.
+    if concurrency == 4 and len(indexed) >= 4:
+        return [lane for half in bisect(indexed, 2) for lane in bisect(half, 1)]
+    return bisect(indexed, 1)
 
 
 def _validate_phase_map(
@@ -691,6 +716,8 @@ def _run_fixed_lane_phase(
 ) -> dict[int, str]:
     lanes = split_fixed_contiguous_lanes(batches, concurrency)
     completed = 0
+    completed_cues = 0
+    total_cues = sum(map(len, batches))
     progress_lock = threading.Lock()
     stop_requested = threading.Event()
 
@@ -698,7 +725,7 @@ def _run_fixed_lane_phase(
         lane_number: int,
         lane: Sequence[tuple[int, Sequence[SubtitleCue]]],
     ) -> dict[int, str]:
-        nonlocal completed
+        nonlocal completed, completed_cues
         lane_result: dict[int, str] = {}
         try:
             for batch_number, batch in lane:
@@ -708,6 +735,7 @@ def _run_fixed_lane_phase(
                     _emit(
                         progress_callback,
                         start_event,
+                        completed_units=completed_cues, total_units=total_cues, unit="cues",
                         current=completed,
                         total=len(batches),
                         batch_number=batch_number,
@@ -724,9 +752,11 @@ def _run_fixed_lane_phase(
                 lane_result.update(batch_result)
                 with progress_lock:
                     completed += 1
+                    completed_cues += len(batch_result)
                     _emit(
                         progress_callback,
                         progress_event,
+                        completed_units=completed_cues, total_units=total_cues, unit="cues",
                         current=completed,
                         total=len(batches),
                         batch_number=batch_number,
@@ -842,8 +872,8 @@ def run_translation(
 
     validate_cache_path(cache_root)
     source = parse_srt(input_srt)
-    if concurrency not in (1, 2):
-        raise ValueError("translation concurrency currently supports only 1 or 2")
+    if concurrency not in (1, 2) and not (concurrency == 4 and provider.provider_id == "codex"):
+        raise ValueError("four translation lanes are only available for Codex")
     profile = profile_override or get_profile(profile_id)
     digest = subtitle_digest(source)
     cache_dir = cache_namespace(
@@ -879,12 +909,15 @@ def run_translation(
             retries=retries,
             force=force,
             progress_callback=progress_callback,
+            concurrency=min(2, concurrency),
         )
     phase_wall_seconds["global_context"] = round(
         time.monotonic() - context_started, 3
     )
 
     batches = make_batches(source, batch_size, max_chars)
+    if concurrency == 4 and len(batches) < 4:
+        concurrency = 2
     planned_lanes = split_fixed_contiguous_lanes(batches, concurrency)
     lane_plan = [
         {
@@ -903,6 +936,10 @@ def run_translation(
     ]
     _emit(progress_callback, "translation_lanes_planned", lanes=lane_plan)
     initial_started = time.monotonic()
+    # Disjoint lanes never translate the same cue. Read the existing batches
+    # once per phase, before dispatch, rather than rescanning after every write.
+    positions = {cue.index: position for position, cue in enumerate(source)}
+    translation_cache = {} if force else _load_cached_cover(cache_dir, "translate", list(positions))
     translated = _run_fixed_lane_phase(
         batches,
         concurrency=concurrency,
@@ -913,17 +950,18 @@ def run_translation(
         run_batch=lambda batch: _run_batch_resilient(
             batch,
             phase="translate",
+            progress_callback=progress_callback,
             cache_dir=cache_dir,
             provider=provider,
             model=model,
             temperature=temperature,
             retries=retries,
-            force=force,
+            phase_cache=translation_cache,
             messages_factory=lambda subset: _translation_messages(
                 subset,
                 profile,
                 global_context,
-                _neighbor_cues(source, subset),
+                _neighbor_cues(source, subset, positions),
             ),
         ),
     )
@@ -935,6 +973,7 @@ def run_translation(
 
     if polish:
         polish_started = time.monotonic()
+        polish_cache = {} if force else _load_cached_cover(cache_dir, "polish", list(positions))
         polished = _run_fixed_lane_phase(
             batches,
             concurrency=concurrency,
@@ -945,18 +984,19 @@ def run_translation(
             run_batch=lambda batch: _run_batch_resilient(
                 batch,
                 phase="polish",
+                progress_callback=progress_callback,
                 cache_dir=cache_dir,
                 provider=provider,
                 model=model,
                 temperature=temperature,
                 retries=retries,
-                force=force,
+                phase_cache=polish_cache,
                 messages_factory=lambda subset: _polish_messages(
                     subset,
                     initial_translation,
                     profile,
                     global_context,
-                    _neighbor_cues(source, subset),
+                    _neighbor_cues(source, subset, positions),
                 ),
             ),
         )
@@ -978,16 +1018,19 @@ def run_translation(
             current=0,
             total=len(initial_kana_ids),
         )
-        residue = [cue for cue in source if cue.index in set(initial_kana_ids)]
+        kana_ids = set(initial_kana_ids)
+        residue = [cue for cue in source if cue.index in kana_ids]
         repaired = _run_batch_resilient(
             residue,
             phase="kana_repair",
+            progress_callback=progress_callback,
             cache_dir=cache_dir,
             provider=provider,
             model=model,
             temperature=temperature,
             retries=retries,
-            force=force if provider.provider_id == "codex" else True,
+            phase_cache=(_load_cached_cover(cache_dir, "kana_repair", initial_kana_ids)
+                         if provider.provider_id == "codex" and not force else {}),
             messages_factory=lambda subset: _repair_messages(
                 subset, translated, source, profile, global_context
             ),
@@ -1039,7 +1082,7 @@ def run_translation(
         "context_strategy": TRANSLATION_CONTEXT_STRATEGY,
         "cache_dir": str(cache_dir),
     }
-    if provider.provider_id in {"codex", "qwen", "kimi", "openai", "anthropic", "gemini"}:
+    if provider.provider_id != "deepseek":
         report["output_sha256"] = subtitle_digest(candidate)
     if provider.provider_id == "codex":
         _check_cancelled(provider)

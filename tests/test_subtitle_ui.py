@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from translation_flow.translation.api_providers import API_PROVIDERS, ENDPOINTS
+from tests import HIDDEN_WPF_FIXTURE
 from tests.test_srt_codex_cli import FIXTURE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,12 +61,13 @@ class SubtitleUiTests(unittest.TestCase):
                 "[void](Request-TranslationFlowCancellation $path);$resume});"
                 "$values|ConvertTo-Json -Depth 5 -Compress", encoding="utf-8-sig")
             values = self.powershell("-File", str(script))
-            self.assertEqual(len(values), 7)
+            self.assertCountEqual([item["EndpointProfile"] for item in values],
+                                  [name for name, config in ENDPOINTS.items() if config.provider != "deepseek"])
             for value in values:
                 self.assertEqual(value["TaskMode"], "srt_translation")
                 self.assertEqual(value["ProviderModel"], "chosen-model")
                 self.assertEqual(value["MaxOutputTokens"], 2048)
-                self.assertIn(value["EndpointProfile"], ENDPOINTS)
+                self.assertEqual(value["ProviderId"], ENDPOINTS[value["EndpointProfile"]].provider)
                 self.assertTrue((Path(value["RequestPath"]).parent / "cancel.requested").exists())
 
     def test_wpf_srt_submission_completion_and_restore_through_real_bridge(self):
@@ -106,7 +108,7 @@ for seq,item in enumerate(events,1):
     print(line,flush=True)
     with (job/'events.jsonl').open('a',encoding='utf-8') as f: f.write(line+'\\n')
 ''', encoding="utf-8")
-            injection = r'''
+            injection = HIDDEN_WPF_FIXTURE + r'''
 # This fixture isolates the original request bridge from the service probe.
 function Start-CheckedBatch { Start-AuthorizedBatch }
 $script:UiTestState=0
@@ -124,7 +126,7 @@ $script:UiTestTimer.Add_Tick({
             Set-SelectedVideo (Join-Path $ProjectRoot 'source.srt')
             $OutputDirectoryBox.Text=$ProjectRoot
             if ((Get-SelectedTaskMode) -ne 'srt_translation' -or $OutputFormatBox.IsEnabled) { throw 'SRT mode selection failed' }
-            foreach($id in @('deepseek','qwen','kimi','openai','anthropic','gemini','codex')) {
+            foreach($id in @('deepseek','qwen','kimi','openai','anthropic','gemini','zhipu','siliconflow','codex')) {
                 $ApiKeyBox.Password='must-be-cleared'
                 Select-ComboBoxItemByTag $ProviderBox $id
                 if ($ApiKeyBox.Password) { throw 'provider switch retained old key' }

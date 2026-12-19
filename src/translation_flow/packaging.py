@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .local_recovery import retry_reporter, run_local_step
 from .srt import parse_srt
 
 
@@ -69,6 +71,19 @@ def _publish_exclusive(candidate: Path, destination: Path) -> None:
     os.rename(candidate, destination)
 
 
+class OriginalMuxError(RuntimeError):
+    retry_reason = "mux_process"
+    retry_seconds = 2
+
+
+def package_original(packager, source, subtitle, output, report, events, cancelled):
+    return run_local_step(
+        lambda: packager.package(source, subtitle, output, report, emit=events),
+        "原画封装", process_error=OriginalMuxError, cancelled=cancelled,
+        on_retry=retry_reporter(events, stage="mkv_packaging"),
+    )
+
+
 class MkvSoftSubtitlePackager:
     """Copy the primary video and every audio stream, adding one zho SRT track."""
 
@@ -97,6 +112,10 @@ class MkvSoftSubtitlePackager:
         )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()[-1000:]
+            if "no space left on device" in detail.lower() or "磁盘空间不足" in detail:
+                raise OSError(errno.ENOSPC, "磁盘空间不足，原画封装未能写入")
+            if label == "MKV mux":
+                raise OriginalMuxError(f"原画封装程序退出码 {result.returncode}。{detail}")
             raise RuntimeError(f"{label} failed with exit code {result.returncode}: {detail}")
         return result
 

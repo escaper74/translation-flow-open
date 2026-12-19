@@ -52,6 +52,33 @@ function Start-TaskDraft {
     return $true
 }
 
+function Update-StorageHint {
+    $hint = $Window.FindName('StorageHintText')
+    $hint.Visibility = 'Collapsed'
+    if (-not $InputVideoBox.Text -or -not $OutputDirectoryBox.Text) { return }
+    try {
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($OutputDirectoryBox.Text)))
+        if ($drive.DriveType -notin @('Fixed','Removable')) { return }
+        $paths = $(if ($script:SelectedFiles.Count -and $InputVideoBox.Text -in $script:SelectedFiles) {
+            $script:SelectedFiles
+        } else { $InputVideoBox.Text })
+        $size = 0L
+        foreach ($path in $paths) { $size += [IO.FileInfo]::new($path).Length }
+        $free = $drive.AvailableFreeSpace
+        $sizeText = $(if ($size -ge 1GB) { '{0:N2} GiB' -f ($size / 1GB) }
+                      elseif ($size -ge 1MB) { '{0:N1} MiB' -f ($size / 1MB) }
+                      elseif ($size -ge 1KB) { '{0:N1} KiB' -f ($size / 1KB) }
+                      else { "$size B" })
+        $hint.Text = '输入 {0} · 目标盘可用 {1:N1} GiB' -f $sizeText, ($free / 1GB)
+        $hint.Text += $(if ($free -lt $size) { '。余量小于输入大小，请留意临时文件和成品占用。' }
+                        else { '。临时文件和成品另占空间。' })
+        $hint.Visibility = 'Visible'
+    } catch {
+        # An optional size hint must never prevent an authorized preflight.
+        $hint.Visibility = 'Collapsed'
+    }
+}
+
 function Set-SelectedFiles([string[]]$Paths) {
     $files = @($Paths | Select-Object -Unique)
     if (-not $files.Count) { return }
@@ -64,6 +91,7 @@ function Set-SelectedFiles([string[]]$Paths) {
     if (-not (Start-TaskDraft)) { return }
     Set-SelectedVideo $files[0]
     $script:SelectedFiles = @($files | ForEach-Object { [IO.Path]::GetFullPath($_) })
+    Update-StorageHint
     $SelectedFilesText.Visibility = $(if ($files.Count -gt 1) { 'Visible' } else { 'Collapsed' })
     $SelectedFilesText.Text = "已选择 $($files.Count) 个文件，将按顺序处理"
     $SelectedFilesText.ToolTip = $script:SelectedFiles -join "`n"
@@ -84,7 +112,7 @@ function Start-QueueCall([System.Collections.IDictionary]$Payload) {
     }
     $shell = [PowerShell]::Create()
     [void]$shell.AddScript({
-        param($bridgePath,$python,$root,$statePath,$payload,$watchId)
+        param($bridgePath,$python,$root,$statePath,$payload,$watchId,$watchStamp,$seenSeq)
         $ErrorActionPreference = 'Stop'
         . $bridgePath
         $queue = Invoke-TranslationFlowQueue -PythonPath $python -WorkingDirectory $root -StateDirectory $statePath -Payload $payload
@@ -103,15 +131,18 @@ function Start-QueueCall([System.Collections.IDictionary]$Payload) {
         $events = @()
         if ($null -ne $selected) {
             $eventPath = Join-Path ([IO.Path]::GetDirectoryName($selected.request_path)) 'events.jsonl'
-            if ([IO.File]::Exists($eventPath)) {
-                # Read small public progress records off the WPF dispatcher.
+            # Keep polling process state, but don't parse the same 1200 JSON
+            # records every two seconds when no new event has arrived.
+            $unchanged = $seenSeq -gt 0 -and $selected.id -eq $watchId -and
+                $selected.last_seq -eq $seenSeq -and "$($selected.id)/$($selected.started_at)" -eq $watchStamp
+            if (-not $unchanged -and [IO.File]::Exists($eventPath)) {
                 $events = @(Get-Content -LiteralPath $eventPath -Encoding UTF8 -Tail 1200 | ForEach-Object {
                     try { $item = $_ | ConvertFrom-Json; if ($item.schema_version -eq 1 -and $item.job_id -eq $selected.job_id) { $item } } catch { }
                 })
             }
         }
         [pscustomobject]@{ Queue=$queue; Watched=$selected; Events=$events }
-    }).AddArgument((Join-Path $PSScriptRoot 'TranslationFlowQueueBridge.ps1')).AddArgument((Resolve-TranslationPython)).AddArgument($ProjectRoot).AddArgument($script:QueueStatePath).AddArgument($Payload).AddArgument($script:CurrentQueueId)
+    }).AddArgument((Join-Path $PSScriptRoot 'TranslationFlowQueueBridge.ps1')).AddArgument((Resolve-TranslationPython)).AddArgument($ProjectRoot).AddArgument($script:QueueStatePath).AddArgument($Payload).AddArgument($script:CurrentQueueId).AddArgument($script:QueueRunStamp).AddArgument($script:LastSeq)
     try {
         $async = $shell.BeginInvoke()
         $script:QueueCall = @{ Shell=$shell; Async=$async; Action=[string]$Payload.action }
@@ -174,11 +205,29 @@ function Test-QueueItemPaused($Item) {
     return $Item.status -eq 'paused' -or ($Item.status -eq 'queued' -and $null -ne $script:QueueSnapshot -and (Get-JsonProperty $script:QueueSnapshot 'paused' $false))
 }
 
+function Get-RecentBatch($Queue) {
+    $submission = Get-JsonProperty $Queue 'submission' $null
+    $ids = @(Get-JsonProperty $submission 'added' @()) + @(Get-JsonProperty $submission 'existing' @())
+    if ($ids.Count) { $Queue.items | Where-Object { $_.id -in $ids } }
+}
+
+function Get-BatchSummary($Queue) {
+    $batch = @(Get-RecentBatch $Queue)
+    if (-not $batch.Count -or ($batch.Count -eq 1 -and $batch[0].status -in @('starting','running','stopping'))) { return '' }
+    $done = @($batch | Where-Object status -eq 'completed').Count
+    $failed = @($batch | Where-Object status -eq 'failed').Count
+    $pending = @($batch | Where-Object { (Test-QueueItemPaused $_) -or $_.status -in @('blocked','stopped','interrupted') }).Count
+    $running = $batch.Count - $done - $failed - $pending
+    $text = "最近一批 $($batch.Count) 项 · 已完成 $done · 待处理 $pending · 失败 $failed"
+    if ($running) { $text += " · 进行中或排队 $running" }
+    return $text
+}
+
 function Apply-QueueSnapshot($Reply) {
     $queue = $Reply.Queue
     if ([IO.Path]::GetFullPath([string]$queue.project_root).TrimEnd('\') -ne [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\')) { throw '后台与当前软件目录不一致。' }
     $script:QueueSnapshot = $queue
-    $labels = @{ queued='等待中'; starting='正在准备'; running='进行中'; stopping='正在停止'; paused='已暂停'; stopped='已停止'; failed='未完成'; interrupted='需要继续'; completed='已完成' }
+    $labels = @{ queued='等待中'; starting='正在准备'; running='进行中'; stopping='正在停止'; paused='已暂停'; blocked='待处理'; stopped='已停止'; failed='未完成'; interrupted='需要继续'; completed='已完成' }
     $priorId = $(if ($null -ne $QueueGrid.SelectedItem) { $QueueGrid.SelectedItem.id } else { '' })
     $rows = @($queue.items | ForEach-Object {
         $work = Get-JsonProperty $_ 'work_progress' $null
@@ -192,8 +241,17 @@ function Apply-QueueSnapshot($Reply) {
     $QueueGrid.SelectedItem = @($rows | Where-Object { $_.id -eq $priorId }) | Select-Object -First 1
     $active = @($queue.items | Where-Object { $_.status -in @('starting','running','stopping') })
     $waiting = @($queue.items | Where-Object { $_.status -eq 'queued' -and -not (Test-QueueItemPaused $_) })
-    $paused = @($queue.items | Where-Object { (Test-QueueItemPaused $_) -or $_.status -in @('stopped','failed','interrupted') })
-    $QueueStatusText.Text = $(if ($queue.paused) { '后续任务已暂停；已有进度会保留。' } elseif ($active.Count) { "正在处理 1 个文件，另有 $($waiting.Count) 个等待中。" } else { "共 $($rows.Count) 个任务；$($paused.Count) 个可继续。" })
+    $paused = @($queue.items | Where-Object { (Test-QueueItemPaused $_) -or $_.status -in @('stopped','failed','interrupted','blocked') })
+    $pausedWithWork = $queue.paused -and ($paused.Count -or $active.Count)
+    $QueueStatusText.Text = $(if ($pausedWithWork) { '后续任务已暂停，已有进度会保留。' }
+        elseif ($active.Count -and $waiting.Count) { "正在处理 1 个文件，另有 $($waiting.Count) 个等待中。" }
+        elseif ($active.Count) { '正在处理 1 个文件。' }
+        else { "共 $($rows.Count) 个任务，$($paused.Count) 个可继续。" })
+    $batchSummary = Get-BatchSummary $queue
+    if ($batchSummary) {
+        if ($pausedWithWork -or $active.Count) { $QueueStatusText.Text += "`n$batchSummary" }
+        else { $QueueStatusText.Text = $batchSummary }
+    }
     $queueError=[string](Get-JsonProperty $queue 'error' '')
     if ($queueError) { $QueueStatusText.Text=$queueError }
     Update-DesignTaskCards
@@ -229,13 +287,25 @@ function Apply-QueueSnapshot($Reply) {
     }
     $script:IsRunning = $watched.status -in @('starting','running','stopping')
     foreach ($event in $Reply.Events) {
-        if ([int]$event.seq -le $script:LastSeq) { continue }
+        if ([int]$event.seq -le $script:LastSeq -or
+            [int]$event.seq -le [int](Get-JsonProperty $watched 'attempt_after_seq' 0)) { continue }
         # Resume appends new events; skip the preceding attempt's terminal records.
         $eventTime = ConvertTo-UiEventTime $event
         $started = Get-JsonProperty $watched 'started_at' $null
         if ($null -ne $started -and $null -ne $eventTime -and $eventTime.ToUnixTimeMilliseconds() -lt ([double]$started * 1000 - 1000)) { continue }
         Handle-BackendEvent $event
     }
+    # Filter records by this attempt, but display the clock from first launch.
+    $first = Get-JsonProperty $watched 'first_started_at' $null
+    if ($null -ne $first) {
+        $script:JobStartedAt = [DateTimeOffset]::FromUnixTimeMilliseconds([long]([double]$first * 1000))
+    }
+    $finished = Get-JsonProperty $watched 'finished_at' $null
+    if ($null -ne $finished -and -not $script:IsRunning) {
+        $script:RunEndedAt = [DateTimeOffset]::FromUnixTimeMilliseconds([long]([double]$finished * 1000))
+    }
+    $reason = [string](Get-JsonProperty $watched 'restart_reason' '')
+    $script:RestartNotice = $(if ($reason) { "$reason，已自动重启 1 次，从上次保存的进度继续。" } else { '' })
     $work = Get-JsonProperty $watched 'work_progress' $null
     if ($null -ne $work) {
         $script:PictureWorkProgress = Get-JsonProperty $work 'picture_workflow' $null
@@ -244,8 +314,16 @@ function Apply-QueueSnapshot($Reply) {
         $script:SubtitleWorkProgress = Get-JsonProperty $work 'translation_flow' $script:SubtitleWorkProgress
     }
     $script:LastActiveStage = [string](Get-JsonProperty $watched 'stage' $script:LastActiveStage)
+    $waits = Get-JsonProperty $watched 'retry_waits' $null
+    if ($null -ne $waits) {
+        $script:RetryWaits = @{}
+        foreach ($entry in $waits.PSObject.Properties) { $script:RetryWaits[$entry.Name] = $entry.Value }
+    }
+    $at = Get-JsonProperty $watched 'last_progress_utc' ''
+    if ($at) { $script:LastProgressAt = ConvertTo-UiEventTime ([pscustomobject]@{timestamp_utc=$at}) }
     if ($script:IsRunning -and @($Reply.Events).Count -eq 0) { $RunStateText.Text = Get-StageLabel $script:LastActiveStage }
     Set-ProgressValue ([double]$watched.progress)
+    if ($script:IsRunning) { Update-ClockPresentation }
     $srText = Get-SuperResolutionProgressText $work
     if ($srText -and $script:IsRunning) { $StageText.Text = $srText }
     $BackgroundButton.Visibility = $(if ($script:IsRunning -or $waiting.Count) { 'Visible' } else { 'Collapsed' })
@@ -261,11 +339,17 @@ function Apply-QueueSnapshot($Reply) {
                 # Reuse the existing file/report gate after the worker verifies termination.
                 Finalize-Result
             } else { Complete-Run $false '没有找到本次完成记录，请查看任务详情。' }
+        } elseif ($watched.status -eq 'blocked') {
+            Complete-Run $false (Get-UiQueueFailureDetail $watched)
+            $RunStateText.Text = '等待处理'
+            $StageText.Text = [string]$watched.message
+            $RecoverySummaryText.Text = [string]$watched.recovery_hint
+            $RetryRunButton.Visibility = 'Visible'
         } elseif ($watched.status -in @('failed','interrupted')) {
-            $errorText = $(if ($null -ne $script:FailedEvent) { Get-EventMessage $script:FailedEvent } else { [string](Get-JsonProperty $watched 'detail' $watched.message) })
-            Complete-Run $false $errorText
+            $fallback = $(if ($null -ne $script:FailedEvent) { Get-EventMessage $script:FailedEvent } else { '' })
+            Complete-Run $false (Get-UiQueueFailureDetail $watched $fallback)
             $hint=[string](Get-JsonProperty $watched 'recovery_hint' '')
-            if ($hint) { $RecoverySummaryText.Text=$hint }
+            if ($hint -and $RunStateText.Text -in @('这一步没能完成','任务后台意外退出')) { $RecoverySummaryText.Text=$hint }
         } elseif ($watched.status -eq 'stopped') { Complete-Run $false '进度已保存' $true }
         elseif ($watched.status -in @('queued','paused')) {
             $RunStateText.Text = $(if ($displayStatus -eq 'paused') { '任务已暂停' } else { '等待前面的任务完成' })
@@ -345,10 +429,14 @@ function Start-AuthorizedBatch {
 }
 
 function Test-QueueResumeSettings {
-    if (-not $script:QueueEnabled -or -not $script:PendingQueueResumeId) { return '' }
-    $row=@($script:QueueSnapshot.items | Where-Object { $_.id -eq $script:PendingQueueResumeId })
-    if (-not $row.Count) { return '没有找到原任务，请从任务列表重新选择。' }
-    $original=Get-TaskCenterResumeRequest $row[0].request_path
+    if ($script:QueueEnabled -and $script:PendingQueueResumeId) {
+        $row=@($script:QueueSnapshot.items | Where-Object { $_.id -eq $script:PendingQueueResumeId })
+        if (-not $row.Count) { return '没有找到原任务，请从任务列表重新选择。' }
+        $original=Get-TaskCenterResumeRequest $row[0].request_path
+    } elseif ($script:PendingSrtRequestPath) {
+        # An SRT history entry can outlive its queue. It still owns its request path.
+        $original=Get-TaskCenterResumeRequest $script:PendingSrtRequestPath
+    } else { return '' }
     $changed=(Get-SelectedTaskMode) -ne $original.TaskMode -or
         [IO.Path]::GetFullPath($InputVideoBox.Text) -ne $original.SourcePath -or
         [IO.Path]::GetFullPath($OutputDirectoryBox.Text) -ne $original.OutputDirectory -or
@@ -366,6 +454,7 @@ function Test-QueueResumeSettings {
         $settings=Get-SelectedProviderSettings
         $changed=$changed -or $settings.Id -ne $original.ProviderId -or $settings.Host -ne $original.ProviderHost -or
             $settings.Model -ne $original.ProviderModel -or [string]$ProfileBox.SelectedItem.Tag -ne $original.ProfileId
+        $changed=$changed -or (Get-PromptIdentity $script:ActivePrompt) -cne (Get-PromptIdentity $original.Prompt)
         if ($settings.Id -notin @('codex','deepseek')) {
             $changed=$changed -or $settings.EndpointProfile -ne $original.EndpointProfile -or $settings.MaxOutputTokens -ne $original.MaxOutputTokens
         }

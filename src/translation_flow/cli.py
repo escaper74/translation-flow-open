@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .contracts import JobRequest
-from .events import EventEmitter
+from .events import EventEmitter, failure_code
 from .runner import TranslationFlowRunner
 from .translation.codex_provider import codex_status, TranslationCancelled
 from .cancellation import interrupts
@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         if emitter is not None:
             emitter.emit(
                 "job_failed",
-                error_code=type(exc).__name__,
+                error_code=failure_code(exc, args.request),
                 message=str(exc),
                 retryable=False,
                 recovery_hint=(

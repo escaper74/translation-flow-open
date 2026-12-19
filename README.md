@@ -129,7 +129,9 @@ Copy-Item .\config\local.example.psd1 .\config\local.psd1
 
 **选择翻译服务**
 
-可选 Codex、DeepSeek、Qwen、Kimi、OpenAI、Anthropic 或 Gemini。
+可选 Codex、DeepSeek、Qwen、Kimi、OpenAI、Anthropic、Gemini、智谱 GLM 或硅基流动。
+
+在“翻译风格”旁点“编辑提示词”，可以分别调整语境分析、初译和精修要求，另存个人预设或恢复官方预设。继续旧任务时沿用原来的提示词。
 
 使用 Codex 时，先按[官方说明](https://learn.chatgpt.com/docs/codex/cli)安装 CLI，再运行 `codex login`；API 方式在界面填写所选服务的 Key。已有日文字幕的话，可以先用一小段 SRT 试一下。开始前的服务连接检查会使用少量账户额度。
 

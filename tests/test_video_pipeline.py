@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from unittest.mock import patch
 
 from video_pipeline.config import (
     CONCEPTUAL_STAGE_ORDER,
@@ -21,6 +22,17 @@ from video_pipeline.events import EventEmitter
 from video_pipeline.runner import PipelineError, PipelineRequest, VideoPipelineRunner
 from video_pipeline.safety import UnsafePathError, ensure_within, safe_remove_tree
 from video_pipeline.state import JobState, ResumeMismatchError, canonical_hash
+from video_pipeline.toolchain import _inspect_nvidia_gpu
+
+
+class ToolchainTests(unittest.TestCase):
+    def test_nvidia_temperature_accepts_both_integer_and_decimal_readings(self) -> None:
+        for reading, expected in (("37", 37), ("37.59", 37.59)):
+            output = f"Test GPU, 555.00, 16384, 1024, 15360, 2, 3, {reading}\n"
+            gpu = subprocess.CompletedProcess(["nvidia-smi.exe"], 0, stdout=output)
+            with self.subTest(reading=reading), patch("video_pipeline.toolchain._run_capture", return_value=gpu):
+                samples = _inspect_nvidia_gpu(enforce_idle=False)["nvidia_gpu_samples"]
+                self.assertEqual(samples[0]["temperature_c"], expected)
 
 
 class ExecutionPlanTests(unittest.TestCase):

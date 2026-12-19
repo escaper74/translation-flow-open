@@ -151,17 +151,37 @@ class CodexProvider:
     def check_connection(self) -> None:
         self.check_cancelled()
         if self.status["status"] != "available":
+            if self.status["status"] == "unavailable":
+                raise FatalProviderError(self.status["message"])
             raise CodexLoginRequired(self.status["message"])
 
     @staticmethod
     def _failure(detail: str) -> FatalProviderError | RetryableProviderError:
         value = detail.casefold()
-        if any(token in value for token in ("usage limit", "quota", "limit reached", "rate limit", "rate_limit", "too many requests")):
-            return CodexQuotaExceeded("Codex 额度或速率限制已触发；成功批次已保留，额度恢复后从同一任务继续。")
-        if any(token in value for token in ("unauthorized", "not logged", "login", "authentication", "token expired", "token_expired", "refresh_token", "401", "403")):
+        # Bare numbers also occur in request identifiers, durations and timestamps.
+        # Only explicit HTTP status context or a named rejection is conclusive.
+        statuses = set(re.findall(
+            r"""\b(?:http(?:/\d(?:\.\d+)?)?(?:[ _-]+error)?|(?:http[ _-])?status(?:[ _-]?code)?|response code|code(?=["']\s*:))"""
+            r"""['"\s:=]+(401|403|429)\b""", value))
+        if any(token in value for token in ("usage limit", "insufficient_quota", "quota exceeded",
+                                            "quota_exceeded", "exceeded your current quota", "credit balance")):
+            return CodexQuotaExceeded("Codex 额度已用尽，成功批次已保留，额度恢复后从同一任务继续。")
+        if "401" in statuses or any(token in value for token in (
+            "unauthorized", "not logged", "login required", "log in again", "authentication failed",
+            "token expired", "token_expired", "refresh_token",
+        )):
             return CodexLoginRequired("Codex 登录失效；请通过官方 codex login 登录后继续，成功批次已保留。")
+        if "403" in statuses or any(token in value for token in (
+            "403 forbidden", "access denied", "permission denied", "insufficient_permissions",
+        )):
+            code = "（HTTP 403）" if "403" in statuses or "403 forbidden" in value else ""
+            return FatalProviderError(f"Codex 拒绝了本次请求{code}，请核对访问权限并继续原任务。")
         if any(token in value for token in ("unsupported", "unknown flag", "unexpected argument", "invalid config", "invalid model")):
             return FatalProviderError("当前 Codex CLI 不支持字幕调用参数；请检查官方 CLI 版本。")
+        if "429" in statuses or any(token in value for token in ("rate limit", "rate_limit", "too many requests")):
+            return RetryableProviderError("Codex 暂时限流。")
+        if "limit reached" in value or "quota" in value or "login" in value:
+            return FatalProviderError("Codex 未能确认本次请求，请检查登录、权限和额度后再继续。")
         return RetryableProviderError("Codex 调用未完成或连接中断；流程仅进行有限重试，成功批次会保留。")
 
     def chat(self, messages: Sequence[dict[str, str]], *, model: str,
@@ -295,9 +315,25 @@ class CodexProvider:
                     "Codex 返回了字幕文本之外的工具活动或不支持的事件类型（"
                     + "、".join(labels[:8]) + "）；本批未被接受。"
                 )
-            if process.returncode != 0 or any(e.get("type") in ("error", "turn.failed") for e in events):
-                raise self._failure(stdout + "\n" + stderr)
-            if not any(e.get("type") == "turn.completed" for e in events) or not output.is_file():
+            # Only actual CLI errors describe a failure. A reconnect countdown
+            # before successful completion is progress, not a second request.
+            completed = any(e.get("type") == "turn.completed" for e in events)
+            errors = []
+            for event in events:
+                if event.get("type") not in {"error", "turn.failed"}:
+                    continue
+                message = str(event.get("error") or event.get("message") or "")
+                if (event.get("type") == "error" and completed and process.returncode == 0
+                        and re.fullmatch(r"Reconnecting(?:\.{3}|…)\s*\d+/\d+", message.strip(), re.I)):
+                    continue
+                errors.append(message)
+            if process.returncode != 0 or errors:
+                detail = "\n".join(errors).strip() or stderr or (stdout if not events else "")
+                failure = self._failure(detail)
+                # No raw provider errors, prompts, subtitles or keys in public events.
+                source = "错误事件" if errors else "进程输出"
+                raise type(failure)(f"{failure}（{source}，退出码 {process.returncode}）")
+            if not completed or not output.is_file():
                 raise RetryableProviderError("Codex 缺少已完成回合或文本结果。")
             content = output.read_text(encoding="utf-8").strip()
             if not content:

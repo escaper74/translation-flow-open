@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
@@ -9,8 +11,9 @@ import subprocess
 import sys
 from threading import Thread
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
+from .cpu_placement import place_jasna_child
 from .plan import ExperimentPlan, ExperimentStep
 
 
@@ -35,6 +38,20 @@ ALL_STEPS = (
 
 class ExperimentError(RuntimeError):
     pass
+
+
+class PictureProcessError(ExperimentError):
+    """The external process has exited and its local step can be resumed."""
+
+    retry_reason = "picture_process"
+    retry_seconds = 2
+
+
+class GpuMemoryError(PictureProcessError):
+    """The picture process exited after an explicit CUDA allocation failure."""
+
+    retry_reason = "gpu_memory"
+    retry_seconds = 15
 
 
 def has_software_decode_fallback(line: str) -> bool:
@@ -111,6 +128,28 @@ def _log_path(plan: ExperimentPlan, step: ExperimentStep) -> Path:
     return plan.paths.logs_dir / f"{step.key}.log"
 
 
+def _jasna_environment(command: tuple[str, ...] | list[str]) -> dict[str, str] | None:
+    """Restrict the scheduling hint to the measured GPU and Jasna process."""
+    if (
+        Path(command[0]).name.casefold() != "jasna.exe" or "cuda:0" not in command
+        or "CUDA_DEVICE_MAX_CONNECTIONS" in os.environ
+        or os.environ.get("TRANSLATION_FLOW_JASNA_TUNING", "1") != "1"
+    ):
+        return None
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # Multiple devices or an unfamiliar name keep the driver's normal policy.
+    if result.returncode or result.stdout.strip() != "NVIDIA GeForce RTX 4080 SUPER":
+        return None
+    return {**os.environ, "CUDA_DEVICE_MAX_CONNECTIONS": "1"}
+
+
 def _run_streamed(
     command: tuple[str, ...] | list[str],
     log_path: Path,
@@ -118,55 +157,99 @@ def _run_streamed(
     mirror_output: bool = True,
     timeout_seconds: float | None = None,
     progress_stall_seconds: float | None = None,
+    output_progress: Callable[[], int] | None = None,
     idle_gpu_threshold_percent: int = 10,
+    timing: dict[str, float] | None = None,
+    on_frame: Callable[[int], None] | None = None,
 ) -> float:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     timed_out = False
     stalled = False
+    cuda_oom = False
+    disk_full = False
     stalled_gpu_utilization: int | None = None
     highest_processed_frame = -1
     last_progress_at = started
+    last_output_bytes = 0
+    watch_progress = output_progress is not None or progress_stall_seconds is not None
+    next_frame_report = started
     last_stall_check_at = 0.0
-    with log_path.open("w", encoding="utf-8", newline="") as log:
+    with log_path.open("w", encoding="utf-8", newline="") as log, ExitStack() as cleanup:
         log.write(f"command={subprocess.list2cmdline(command)}\n")
         log.flush()
-        process = subprocess.Popen(
+        environment = _jasna_environment(command)
+        if environment is not None:
+            log.write("Jasna child CUDA_DEVICE_MAX_CONNECTIONS=1\n")
+        process = cleanup.enter_context(subprocess.Popen(
             command,
+            env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-        )
+        ))
         assert process.stdout is not None
+        # The reader owns the pipe. Popen.__exit__ would otherwise block on
+        # close() if a surviving helper still held the other end open.
+        pipe, process.stdout = process.stdout, None
         output: Queue[str | None] = Queue()
 
         def read_output() -> None:
             try:
-                for stream_line in process.stdout:
-                    output.put(stream_line)
+                with pipe:
+                    for stream_line in pipe:
+                        output.put(stream_line)
             finally:
                 output.put(None)
 
         reader = Thread(target=read_output, name="jasna-output-reader", daemon=True)
+
+        # A failed log write must not leave a second writer running on resume.
+        @cleanup.callback
+        def stop_stream() -> None:
+            _terminate_process_tree(process)  # no-op after a normal exit
+            if reader.is_alive():
+                reader.join(timeout=2)
+
+        if environment is not None:
+            mask = place_jasna_child(process)
+            if mask:
+                log.write(f"Jasna child preferred L3 mask={mask:#x}\n")
         reader.start()
         while True:
             now = time.perf_counter()
             elapsed = now - started
-            if timeout_seconds is not None and elapsed >= timeout_seconds:
-                timed_out = True
-                _terminate_process_tree(process)
-                break
-            if (
-                progress_stall_seconds is not None
-                and now - last_progress_at >= progress_stall_seconds
-                and (
-                    last_stall_check_at == 0.0
-                    or elapsed - last_stall_check_at >= 15.0
-                )
-            ):
+            silent = now - last_progress_at if watch_progress else elapsed
+            expired = timeout_seconds is not None and silent >= timeout_seconds
+            suspect = (progress_stall_seconds is not None and highest_processed_frame > 0
+                       and silent >= progress_stall_seconds
+                       and (last_stall_check_at == 0 or elapsed - last_stall_check_at >= 15))
+            if (expired or suspect) and process.poll() is None:
+                # Poll the destination only on suspicion. Progress lines can be
+                # sparse while the encoder is still writing useful data.
+                if output_progress:
+                    try:
+                        size = output_progress()
+                    except FileNotFoundError:
+                        size = 0
+                    except OSError:
+                        size = None
+                    if size is not None and size > last_output_bytes:
+                        last_output_bytes = size
+                        last_progress_at = now
+                        log.write(f"output_progress_bytes={size} elapsed={elapsed:.3f}s\n")
+                        log.flush()
+                        continue
+                    if size is None and not expired:
+                        last_stall_check_at = elapsed
+                        continue
+                if expired:
+                    timed_out = True
+                    _terminate_process_tree(process)
+                    break
                 last_stall_check_at = elapsed
                 stalled_gpu_utilization = _gpu_utilization_percent()
                 log.write(
@@ -176,7 +259,7 @@ def _run_streamed(
                 )
                 log.flush()
                 if (
-                    stalled_gpu_utilization is not None
+                    process.poll() is None and stalled_gpu_utilization is not None
                     and stalled_gpu_utilization <= idle_gpu_threshold_percent
                 ):
                     stalled = True
@@ -185,6 +268,11 @@ def _run_streamed(
             try:
                 line = output.get(timeout=0.5)
             except Empty:
+                if process.poll() is not None:
+                    # Allow the reader to drain buffered lines after a normal exit.
+                    reader.join(timeout=.5)
+                    if reader.is_alive() and output.empty():
+                        break
                 continue
             if line is None:
                 break
@@ -193,35 +281,52 @@ def _run_streamed(
                 sys.stdout.flush()
             log.write(line)
             log.flush()
+            lower = line.casefold()
+            disk_full |= "no space left on device" in lower or "磁盘空间不足" in lower
+            if progress_stall_seconds is not None:
+                cuda_oom |= any(marker in lower for marker in (
+                    "cuda out of memory", "cuda error: out of memory", "cuda_error_out_of_memory",
+                    "cudaerrormemoryallocation",
+                ))
             frames = PROCESSED_FRAME_PATTERN.findall(line)
             if frames:
                 current_frame = max(int(value) for value in frames)
                 if current_frame > highest_processed_frame:
-                    highest_processed_frame = current_frame
                     last_progress_at = time.perf_counter()
+                    if timing is not None and highest_processed_frame <= 0 < current_frame:
+                        timing["first_progress_seconds"] = last_progress_at - started
+                    highest_processed_frame = current_frame
+                    if on_frame and current_frame > 0 and last_progress_at >= next_frame_report:
+                        on_frame(current_frame)
+                        next_frame_report = last_progress_at + 10.0
         try:
             return_code = process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             process.kill()
             return_code = process.wait()
-        reader.join(timeout=2)
-        process.stdout.close()
         elapsed = time.perf_counter() - started
         log.write(f"\nreturn_code={return_code}\nelapsed_seconds={elapsed:.3f}\n")
 
-    if timed_out:
+    if reader.is_alive():
         raise ExperimentError(
-            f"外部处理墙钟超过 {timeout_seconds:.0f} 秒，已终止并保留日志：{log_path}。"
-            "不要自动重试，应先排查输入、工具或资源。"
+            f"画面工具已退出（退出码 {return_code}），辅助程序仍占用输出，未自动重试。"
+            f"请确认辅助程序退出后继续原任务。日志：{log_path}"
         )
+    if disk_full and (timed_out or stalled or return_code != 0):
+        raise OSError(errno.ENOSPC, "画面工作目录的磁盘空间不足，请释放空间后继续", str(log_path))
+    if timed_out:
+        reason = (f"外部处理连续 {timeout_seconds:g} 秒没有新进展" if watch_progress
+                  else f"外部处理墙钟超过 {timeout_seconds:g} 秒")
+        raise PictureProcessError(f"{reason}，已终止并保留日志：{log_path}。")
     if stalled:
-        raise ExperimentError(
+        raise PictureProcessError(
             f"Jasna 约 {progress_stall_seconds:.0f} 秒没有帧进展，且 GPU 利用率仅 "
             f"{stalled_gpu_utilization}%，已终止并保留日志：{log_path}。"
-            "不要自动重试，应先排查解码、引擎或输入。"
         )
     if return_code != 0:
-        raise ExperimentError(f"外部命令失败，退出码 {return_code}；日志：{log_path}")
+        if cuda_oom:
+            raise GpuMemoryError("显存不足。请释放显存后继续原任务，已完成的画面段会保留。")
+        raise PictureProcessError(f"外部命令失败，退出码 {return_code}；日志：{log_path}")
     return elapsed
 
 
@@ -343,7 +448,12 @@ def _decode_spots(
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _verify_short(plan: ExperimentPlan) -> dict[str, Any]:

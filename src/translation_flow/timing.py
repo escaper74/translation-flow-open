@@ -46,21 +46,26 @@ def summarize_events(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             attempt["wall_seconds"] = (max(0, (timestamp - beginning).total_seconds())
                                        if attempt["job_start_observed"] else None)
             attempt["unfinished_stages"] = list(starts)
-    return {"schema_version": 1, "attempts": attempts,
+    # Keep time spent between attempts visible without adding parallel stages.
+    elapsed = None
+    if attempts and attempts[0]["job_start_observed"] and attempts[-1].get("ended_at"):
+        elapsed = max(0.0, (datetime.fromisoformat(attempts[-1]["ended_at"])
+                            - datetime.fromisoformat(attempts[0]["started_at"])).total_seconds())
+    return {"schema_version": 1, "attempts": attempts, "elapsed_seconds": elapsed,
             "completed_attempt_wall_seconds": sum(a["wall_seconds"] or 0 for a in attempts),
             "notes": ["Parallel stage durations must not be added to obtain wall time.",
-                      "Wall time excludes gaps between separate attempts; resumed stages are labelled.",
+                      "Elapsed time includes pauses. Per-attempt wall times exclude gaps.",
                       "Unknown/missing stage starts have null duration, not an estimated zero."]}
 
 
 def write_timing_summary(events_path: Path, job_id: str) -> Path:
     events = []
-    for line in events_path.read_text(encoding="utf-8").splitlines():
+    for line in events_path.read_bytes().splitlines():
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
-        if event.get("job_id") == job_id and event.get("timestamp_utc"):
+        if isinstance(event, dict) and event.get("job_id") == job_id and event.get("timestamp_utc"):
             events.append(event)
     summary = summarize_events(events)
     summary["job_id"] = job_id

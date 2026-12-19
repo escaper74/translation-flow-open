@@ -15,6 +15,9 @@ from translation_flow.translation import DeepSeekProvider
 
 
 class _Provider:
+    provider_id = "deepseek"
+    cache_identity = "deepseek:offline"
+
     def __init__(self, model: str | None = None) -> None:
         self.checked = False
         self.model = model
@@ -253,6 +256,7 @@ class RunnerTests(unittest.TestCase):
                         "provider": DeepSeekProvider.provider_id,
                         "model": DEFAULT_DEEPSEEK_MODEL,
                         "source_sha256": subtitle_digest(fused_cues),
+                        "input": str(job_root / "asr" / "fusion.ja.srt"),
                         "output": str(chinese_srt),
                         "warnings": [],
                     }
@@ -316,6 +320,7 @@ class RunnerTests(unittest.TestCase):
                         "provider": DeepSeekProvider.provider_id,
                         "model": DEFAULT_DEEPSEEK_MODEL,
                         "source_sha256": subtitle_digest(fused_cues),
+                        "input": str(job_root / "asr" / "fusion.ja.srt"),
                         "output": str(chinese_srt),
                         "warnings": [],
                     }

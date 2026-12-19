@@ -143,6 +143,11 @@ def run_request(path: Path, digest: str, tool_root: str):
                 os.environ.pop("SUBTITLE_API_KEY", None)
             module = importlib.import_module(info["module"])
             return module.main(["--request", str(path)])
+    except OSError as exc:
+        # The disk holding events.jsonl may itself be full. A return code can
+        # still reach the worker without writing another event on that drive.
+        import errno
+        return errno.ENOSPC if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112 else 1
     except Exception:
         # Parent reports failed startup without echoing private request contents.
         return 1
@@ -163,6 +168,8 @@ def main(argv=None):
     parser.add_argument("--tool-root", default="")
     args = parser.parse_args(argv)
     if args.run_request:
+        from .process_tree import join_request_job
+        join_request_job()
         return run_request(args.run_request, args.request_digest, args.tool_root)
     try:
         if args.state_dir is None:

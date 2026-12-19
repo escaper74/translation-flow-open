@@ -4,6 +4,9 @@ $script:PictureWorkProgress = $null
 $script:SuperResolutionWorkProgress = $null
 $script:AsrWorkProgress = $null
 $script:SubtitleWorkProgress = $null
+$script:RetryWaits = @{}
+$script:LastProgressAt = $null
+$script:RestartNotice = ''
 
 function Set-UiPage([string]$Page) {
     $Window.FindName('HomePanel').Visibility = $(if ($Page -eq 'home') { 'Visible' } else { 'Collapsed' })
@@ -20,11 +23,28 @@ function Update-ProgressPresentation {
     $work = [pscustomobject]@{asr_a=$script:AsrWorkProgress;translation_flow=$script:SubtitleWorkProgress;
         picture_workflow=$script:PictureWorkProgress;super_resolution=$script:SuperResolutionWorkProgress}
     $view = Get-UiWorkPresentation $script:LastActiveStage $work
+    $count = Get-UiSubtitleCount $script:SubtitleWorkProgress
+    $dual = $script:IsRunning -and $count -and $null -ne $view -and $view.Caption -in @('画面进度','超分进度')
+    (Get-Control 'ParallelSubtitlePanel').Visibility = $(if ($dual) { 'Visible' } else { 'Collapsed' })
+    if ($dual) {
+        (Get-Control 'ParallelSubtitleText').Text = "$($view.Secondary)    $count"
+        (Get-Control 'ParallelSubtitleBar').Value = 100 * $script:SubtitleWorkProgress.completed_units / $script:SubtitleWorkProgress.total_units
+    }
     if ($script:IsRunning -and $null -ne $view) {
         (Get-Control 'ProgressCaption').Text = $view.Caption
         $ProgressText.Text = $view.Text
         $RunStateText.Text = $view.Status + $(if ($view.Secondary) { ' · ' + $view.Secondary } else { '' })
-        $StageText.Text = $view.Text
+        $StageText.Text = $(if ($view.Caption -eq '字幕进度') { '已保存字幕进度' } else { $view.Text })
+        if ($view.Caption -eq '对白时间位置') { $StageText.Text = '按最近识别到的对白显示，静音期间位置可能不变。' }
+        if ($view.Status -eq '处理画面') {
+            $frames = Get-UiObjectProperty $script:PictureWorkProgress 'processed_frames' 0
+            if ($frames -gt 0) {
+                $segment = $script:PictureWorkProgress.completed_units + 1
+                $StageText.Text = "第 $segment 段已处理 $frames 帧，检查通过后计入完成段数。"
+            } elseif ($dual) {
+                $StageText.Text = '画面和字幕分别保存，任一分支暂停时另一边可继续。'
+            }
+        }
         if ($view.Status -eq '拼接与检查') { $StageText.Text += '；正在拼接并检查视频轨' }
         $ProgressBar.Visibility = $(if ($view.Caption -eq '超分进度') { 'Hidden' } else { 'Visible' })
         $ProgressBar.BeginAnimation([Windows.Controls.Primitives.RangeBase]::ValueProperty, $null)
@@ -43,6 +63,13 @@ function Update-ProgressPresentation {
 }
 
 function Reset-RunPresentation {
+    $script:RetryWaits = @{}
+    $script:LastProgressAt = $null
+    $script:RestartNotice = ''
+    (Get-Control 'RunNoticeText').Visibility = 'Collapsed'
+    (Get-Control 'ParallelSubtitlePanel').Visibility = 'Collapsed'
+    $RetryRunButton.Content = '继续任务'
+    $RetryRunButton.Tag = $null
     $script:PictureWorkProgress = $null
     $script:SuperResolutionWorkProgress = $null
     $script:AsrWorkProgress = $null
@@ -86,6 +113,7 @@ function Reset-RunPresentation {
 function Set-StageIndicators([string]$Stage, [bool]$Completed = $false) {
     $index = 0
     if ($Stage -match '^(source_review|asr_review|context|translation|translate_initial|polish|kana_repair|subtitle_validation)$') { $index = 1 }
+    if ($Stage -eq 'picture_workflow' -and $script:CurrentWorkflowMode -eq 'translation_picture_final') { $index = 1 }
     if ($Stage -eq 'super_resolution' -and $script:CurrentWorkflowMode -eq 'translation_super_resolution') { $index = 1 }
     if ($Stage -match '^(packaging|mkv_packaging|technical_validation|media_probe|compatibility_preflight|media_repackage|mp4_delivery|final_mux)$') { $index = 2 }
     $dots = @($RecognizeDot, $TranslateDot, $ExportDot)
@@ -136,10 +164,19 @@ function Update-LivePresentation($Event) {
         $script:PictureWorkProgress = $null; $script:SuperResolutionWorkProgress = $null
         $script:AsrWorkProgress = $null; $script:SubtitleWorkProgress = $null
     }
-    if ($script:CurrentWorkflowMode -in @('translation_picture_final','translation_super_resolution')) {
-        $subtitle = Get-UiSubtitleProgressState $Event
-        if ($null -ne $subtitle) { $script:SubtitleWorkProgress = $subtitle }
+    if ($eventName -in @('job_started','stage_started','stage_progress','stage_completed')) {
+        $script:LastProgressAt = ConvertTo-UiEventTime $Event
     }
+    if ($eventName -in @('provider_retry','resource_retry')) {
+        if ($Event.state -eq 'waiting') { $script:RetryWaits[$Event.retry_id] = $Event }
+        else { $script:RetryWaits.Remove($Event.retry_id) }
+    }
+    if ($eventName -in @('job_started','job_completed','job_failed','job_cancelled') -or
+        ($eventName -eq 'stage_failed' -and $stage -eq 'translation_flow')) {
+        $script:RetryWaits = @{}
+    }
+    $subtitle = Get-UiSubtitleProgressState $Event
+    if ($null -ne $subtitle) { $script:SubtitleWorkProgress = $subtitle }
     if ($stage -eq 'asr_a') {
         if (Get-UiSegmentProgressText $Event) { $script:AsrWorkProgress = $Event }
         if ($eventName -eq 'stage_completed') { $script:AsrWorkProgress = $null }
@@ -150,11 +187,21 @@ function Update-LivePresentation($Event) {
     }
     if ($stage -eq 'picture_workflow') {
         if (Get-UiSegmentProgressText $Event) { $script:PictureWorkProgress = $Event }
-        if ($eventName -eq 'stage_completed') { $script:PictureWorkProgress = $null }
+        # Frame samples refresh the current segment without changing the subtitle phase.
+        if ($eventName -eq 'stage_progress' -and (Get-JsonProperty $Event 'processed_frames' 0) -gt 0) {
+            Update-ClockPresentation
+            return
+        }
+        if ($eventName -in @('stage_completed','stage_failed')) {
+            $script:PictureWorkProgress = [pscustomobject]@{phase=$eventName.Substring(6)}
+        }
     }
     if ($eventName -in @('stage_started','stage_progress','stage_completed')) {
         if ($stage) {
-            if ($script:LastActiveStage -ne $stage) { $script:EtaObservation = $null; $script:EtaRange = '' }
+            if ($null -ne $script:EtaObservation -and ($script:EtaObservation.Stage -ne $stage -or $eventName -eq 'stage_completed')) {
+                $script:EtaObservation = $null
+                $script:EtaRange = ''
+            }
             $script:LastActiveStage = $stage
         }
         if ($eventName -ne 'stage_completed') {
@@ -180,8 +227,8 @@ function Update-LivePresentation($Event) {
 }
 
 function Update-ClockPresentation {
+    $end = $(if ($null -ne $script:RunEndedAt) { $script:RunEndedAt } else { [DateTimeOffset]::UtcNow })
     if ($null -ne $script:JobStartedAt) {
-        $end = $(if ($null -ne $script:RunEndedAt) { $script:RunEndedAt } else { [DateTimeOffset]::UtcNow })
         $seconds = [Math]::Max(0, ($end - $script:JobStartedAt).TotalSeconds)
         $span = [TimeSpan]::FromSeconds($seconds)
         $ElapsedText.Text = $(if ($span.TotalHours -ge 1) { '{0}:{1:00}:{2:00}' -f [int][Math]::Floor($span.TotalHours),$span.Minutes,$span.Seconds } else { '{0:00}:{1:00}' -f [int][Math]::Floor($span.TotalMinutes),$span.Seconds })
@@ -190,17 +237,42 @@ function Update-ClockPresentation {
     Update-DurationSummary
     Update-ProgressPresentation
     $EtaText.Text = $(if ($script:EtaRange) { $script:EtaRange } elseif ($script:LastActiveStage -in @('asr_a','whisper_a','asr_c','whisper_c','super_resolution')) { '暂无可靠估算' } else { '正在估算' })
-    if ($null -ne $script:EtaObservation -and ([DateTimeOffset]::UtcNow - $script:EtaObservation.LastAt).TotalSeconds -gt 120) { $EtaText.Text = '等待新的进度' }
+    $notice = Get-Control 'RunNoticeText'
+    $message = Get-UiRetryText $script:RetryWaits.Values
+    $picture = Get-UiLaneNotice $script:PictureWorkProgress '画面' $end
+    $subtitle = Get-UiLaneNotice $script:SubtitleWorkProgress '字幕' $end
+    $last = $(if ($null -ne $script:LastProgressAt) { $script:LastProgressAt } else { $script:JobStartedAt })
+    (Get-Control 'EtaLabel').Text = $(if ($message) { '自动恢复' }
+        elseif ($script:EtaRange -and $null -ne $script:PictureWorkProgress) { '字幕阶段预计还需' }
+        else { '当前阶段预计还需' })
+    if ($message) {
+        $EtaText.Text = '等待自动重试'
+    } elseif ($picture -or $subtitle) {
+        $EtaText.Text = '暂无可靠估算'
+    } elseif ($null -ne $last -and ($end - $last).TotalSeconds -gt 120) {
+        $EtaText.Text = '暂无可靠估算'
+        $message = "上次进度更新于 $($last.ToLocalTime().ToString('HH:mm:ss'))。暂未收到新进度，正在等待后台更新。"
+    }
+    $picturePhase = Get-UiObjectProperty $script:PictureWorkProgress 'phase' ''
+    $subtitlePhase = Get-UiObjectProperty $script:SubtitleWorkProgress 'phase' ''
+    if ($picturePhase -eq 'failed' -and $subtitlePhase -eq 'running') { $picture += " 字幕仍在继续。" }
+    if ($subtitlePhase -eq 'failed' -and $picturePhase -in @('preparing','segments','assembling')) {
+        $subtitle += " 画面仍在继续。"
+    }
+    $message = (@($picture, $subtitle, $message, $script:RestartNotice) | Where-Object { $_ }) -join [Environment]::NewLine
+    $notice.Text = $message
+    $notice.Visibility = $(if ($message) { 'Visible' } else { 'Collapsed' })
 }
 
 function Complete-RunPresentation([bool]$Succeeded, [bool]$Cancelled) {
+    (Get-Control 'RunNoticeText').Visibility = 'Collapsed'
     $StopRunButton.Visibility = 'Collapsed'
     if ($Succeeded -or $Cancelled) {
         (Get-Control 'FailureDetailText').Text = ''
         (Get-Control 'FailureDetailText').Visibility = 'Collapsed'
     }
     $terminal = $(if ($Succeeded) { $script:CompletedEvent } elseif ($Cancelled) { $script:CancelledEvent } else { $script:FailedEvent })
-    $script:RunEndedAt = ConvertTo-UiEventTime $terminal
+    if ($null -ne $terminal) { $script:RunEndedAt = ConvertTo-UiEventTime $terminal }
     if ($null -eq $script:RunEndedAt) { $script:RunEndedAt = [DateTimeOffset]::UtcNow }
     $script:RunPresentationState = $(if ($Succeeded) { 'completed' } elseif ($Cancelled) { 'stopped' } else { 'failed' })
     Update-ProgressPresentation

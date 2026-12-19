@@ -10,9 +10,11 @@ import threading
 from typing import Any, Callable, Mapping
 
 from final_mux import FinalMuxConfig, FinalMuxWorkflow
+from final_mux.workflow import MuxProcessError, validate_published_size
+from translation_flow.local_recovery import retry_reporter, run_local_step
 from jasna_picture import PictureWorkflowConfig, run_picture_workflow
 from media_planning import MediaRepackageRequest, MediaRepackageRunner, OutputTarget
-from translation_flow.events import EventEmitter
+from translation_flow.events import EventEmitter, failure_code
 from translation_flow.contracts import ApiProviderRequest
 from translation_flow.packaging import validate_completed_mkv
 from translation_flow.runner import TranslationFlowRunner, _safe_stem, _validate_api_translation
@@ -30,13 +32,26 @@ REPORT_TIME_TOLERANCE_SECONDS = Decimal("0.05")
 REPORT_DURATION_TOLERANCE_SECONDS = Decimal("2.0")
 
 
-def picture_progress_payload(done: int, total: int) -> dict[str, Any]:
-    # Counts describe verified segments, not elapsed time or a completed movie.
-    assembling = done == total
-    return dict(completed_units=done, total_units=total, unit="segments",
-                phase="assembling" if assembling else "segments",
-                detail=f"画面分段已完成 {done}/{total} 段。" +
-                       ("正在拼接并检查视频轨。" if assembling else ""))
+def run_final_mux(workflow, config, events, cancelled):
+    return run_local_step(lambda: workflow.run(config), "最终封装", process_error=MuxProcessError,
+                          cancelled=cancelled, on_retry=retry_reporter(events, stage="final_mux"))
+
+
+def picture_progress_reporter(events: EventEmitter, *, picture_only: bool = False):
+    def report(done: int, total: int, processed_frames: int = 0) -> None:
+        detail = f"画面分段已完成 {done}/{total} 段。"
+        payload = {}
+        if done == total:
+            detail += "正在拼接并检查视频轨。"
+        elif processed_frames:
+            payload["processed_frames"] = processed_frames
+            detail += f"第 {done + 1} 段已处理 {processed_frames} 帧。"
+        if picture_only:
+            payload["overall_percent"] = round(85 * done / total, 1)
+        events.emit("stage_progress", stage="picture_workflow", completed_units=done,
+                    total_units=total, unit="segments", phase="assembling" if done == total else "segments",
+                    detail=detail, **payload)
+    return report
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -451,6 +466,7 @@ class FullWorkflowRunner:
             raise FileNotFoundError(f"翻译结果缺少正式 ASR fusion SRT：{fusion_srt}")
         fusion_cues = parse_srt(fusion_srt)
         translation_source = fusion_cues
+        source_review = {}
         if translation.provider.id == "codex":
             from translation_flow.codex_runner import validate_codex_translation
             reviewed, _, source_review, _ = validate_codex_translation(
@@ -489,7 +505,10 @@ class FullWorkflowRunner:
                 Path(str(outputs["final_mkv"])), Path(str(outputs["technical_report"])),
                 source, Path(str(outputs["chinese_srt"])),
             )
-        return dict(result)
+        # The saved translation result points to the reports but omits their notices.
+        notices = [message for report in (source_review, translation_report)
+                   for message in report.get("warnings", []) if isinstance(message, str) and message]
+        return {**result, "translation_warnings": notices}
 
     def _run_or_reuse_translation(
         self,
@@ -500,9 +519,9 @@ class FullWorkflowRunner:
         provider_label = "DeepSeek" if self.request.translation.provider.id == "deepseek" else self.request.translation.provider.id
         if result_path.is_file():
             try:
-                return self._validate_translation_result(
+                validated = self._validate_translation_result(
                     _load_json(result_path, "翻译完成报告")
-                ), True
+                )
             except Exception as exc:
                 if not self.api_key and self.request.translation.provider.id != "codex":
                     raise ValueError(
@@ -510,6 +529,12 @@ class FullWorkflowRunner:
                         "未通过谱系验证，无法复用"
                     ) from exc
                 raise
+            # Fresh runs already forward these through _TranslationEventRelay.
+            for message in validated["translation_warnings"]:
+                self.events.emit("warning", code="TRANSLATION_WARNING", message=message)
+            self.events.emit("stage_completed", stage="translation_flow", resumed=True,
+                             overall_percent=60, detail="已核对并复用原字幕和原画封装成片。")
+            return validated, True
 
         if not self.api_key and self.request.translation.provider.id == "deepseek":
             raise ValueError("缺少本次 DeepSeek API Key，且没有可复用的正式翻译结果")
@@ -598,6 +623,7 @@ class FullWorkflowRunner:
             raise ValueError("最终汇合报告的输出与顶层 workflow 不匹配")
         if not config.output.is_file():
             raise FileNotFoundError(f"最终成片不存在：{config.output}")
+        validate_published_size(report, config.output)
         checks = technical.get("checks", {}) if isinstance(technical, Mapping) else {}
         if (
             not isinstance(checks, Mapping)
@@ -614,11 +640,11 @@ class FullWorkflowRunner:
         if config.output.is_file() and config.report_path.is_file():
             report = _load_json(config.report_path, "最终汇合报告")
             return self._validate_final_result(report, config), True
-        if config.output.exists() or config.report_path.exists():
-            raise FileExistsError("最终汇合只存在部分终态，保留现场并停止")
+        if config.report_path.exists():
+            raise FileExistsError("最终汇合缺少成片，已保留报告和任务进度")
         workflow = self.final_mux_factory(self.ffmpeg, self.ffprobe)
-        report = workflow.run(config)
-        return self._validate_final_result(report, config), False
+        report = run_final_mux(workflow, config, self.events, self._stopped)
+        return self._validate_final_result(report, config), bool(report.get("recovered_report"))
 
     def _mp4_delivery_request(self) -> MediaRepackageRequest:
         translation = self.request.translation
@@ -696,6 +722,7 @@ class FullWorkflowRunner:
             detail=f"{'A+C' if self.request.translation.asr_mode == 'a_c' else 'A'} 已完成识别；与翻译并行开始整片画面处理。",
         )
         try:
+            progress = picture_progress_reporter(self.events)
             raw_result = self.picture_runner(
                 self._picture_config(),
                 confirm_gpu_ready=True,
@@ -704,9 +731,9 @@ class FullWorkflowRunner:
                 ),
                 mirror_output=False,
                 cancelled=self._stopped,
-                on_progress=lambda done, total: self.events.emit(
-                    "stage_progress", stage="picture_workflow",
-                    **picture_progress_payload(done, total)),
+                on_progress=progress,
+                on_frame_progress=progress,
+                on_retry=retry_reporter(self.events),
             )
             result = self._validate_picture_result(raw_result)
             for warning in result.get("informational_warnings", []):
@@ -728,7 +755,7 @@ class FullWorkflowRunner:
         except BaseException as exc:
             self.events.emit(
                 "stage_failed",
-                stage="picture_workflow",
+                stage="picture_workflow", error_code=failure_code(exc, self.paths.workflow_root),
                 detail=f"画面分支失败并保留检查点：{exc}",
             )
             raise
@@ -787,7 +814,7 @@ class FullWorkflowRunner:
                 translation_error = exc
                 self.events.emit(
                     "stage_failed",
-                    stage="translation_flow",
+                    stage="translation_flow", error_code=failure_code(exc, self.paths.workflow_root),
                     detail=f"翻译分支失败并保留检查点：{exc}",
                 )
             finally:
@@ -926,7 +953,7 @@ class FullWorkflowRunner:
                 mp4_stage["report"] = str(mp4_request.technical_report_path)
             if mp4_error is not None:
                 mp4_stage["error"] = mp4_error
-            workflow_warnings: list[str] = []
+            workflow_warnings = list(translation_result["translation_warnings"])
             asr = translation_result.get("asr", {})
             if isinstance(asr, Mapping):
                 structure_warnings = asr.get("structure_warnings", {})

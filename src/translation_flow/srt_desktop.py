@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 from .contracts import ApiProviderRequest, JobRequest
-from .events import EventEmitter
+from .events import EventEmitter, failure_code
 from .srt import parse_srt, subtitle_digest, validate_timeline
 from .translation import cli as srt_cli
 from .translation.codex_provider import TranslationCancelled
@@ -26,7 +26,7 @@ def load_request(path: Path) -> JobRequest:
     value = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(value, dict) or set(value) - {
         "schema_version", "workflow_mode", "job_id", "input_srt", "output_dir",
-        "profile_id", "provider", "consent",
+        "profile_id", "prompt", "provider", "consent",
     }:
         raise ValueError("SRT request 只能包含公开任务配置，密钥通过进程环境传入")
     if value.get("workflow_mode") != "srt_translation":
@@ -77,9 +77,10 @@ def run(request: JobRequest, events: EventEmitter) -> dict:
             "--input", str(request.input_video), "--output", str(output),
             "--report", str(report_path), "--cache-dir", str(job / "cache"),
             "--provider", request.provider.id, "--model", request.provider.model,
-            "--profile", request.profile_id,
             "--consent-subtitle-text-to-provider", request.provider.id,
         ]
+        if not request.prompt:
+            argv += ["--profile", request.profile_id]
         if isinstance(request.provider, ApiProviderRequest):
             argv += ["--endpoint-profile", request.provider.endpoint_profile,
                      "--max-output-tokens", str(request.provider.max_output_tokens)]
@@ -87,6 +88,9 @@ def run(request: JobRequest, events: EventEmitter) -> dict:
         phase_progress = {}
         def progress(item: dict) -> None:
             name = item.get("event", "")
+            if name == "provider_retry":
+                events.emit(**item)
+                return
             if name.startswith("polish"):
                 stage, percent = "polish", 65
             elif name.startswith("kana"):
@@ -105,9 +109,11 @@ def run(request: JobRequest, events: EventEmitter) -> dict:
             percent = max(percent, phase_progress.get(stage, 0))
             phase_progress[stage] = percent
             events.emit("stage_progress", stage=stage, overall_percent=percent,
-                        detail=detail, resumed=item.get("resumed", False))
+                        detail=detail, resumed=item.get("resumed", False),
+                        **{key: item[key] for key in ("completed_units", "total_units", "unit") if key in item})
         status = srt_cli.main(argv, progress_callback=progress, cancelled=signal.exists,
-                              log=lambda message: events.emit("diagnostic", message=message))
+                              log=lambda message: events.emit("diagnostic", message=message),
+                              **({"profile_override": request.prompt} if request.prompt else {}))
         if status == 2:
             raise TranslationCancelled("SRT 翻译已停止，成功批次已保留")
         if status:
@@ -167,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     except (Exception, SystemExit) as exc:
         # argparse diagnostics use stderr; they cannot be interpreted as JSONL success.
         if events:
-            events.emit("job_failed", message=str(exc))
+            events.emit("job_failed", error_code=failure_code(exc, args.request), message=str(exc))
         else:
             print(str(exc), file=sys.stderr)
         return 1

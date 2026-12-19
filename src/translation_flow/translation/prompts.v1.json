@@ -1,0 +1,14 @@
+{
+  "normal": {
+    "style": "Use natural, faithful, concise, colloquial Simplified Chinese subtitles. Preserve meaning, tone, names, relationships, honorific implications, jokes, short utterances, and audible interjections. Do not sanitize or intensify content, and do not invent actions, relationships, plot, or facts absent from the source.",
+    "context": "",
+    "translation": "",
+    "polish": ""
+  },
+  "adult_direct": {
+    "style": "All participants are adults, and the scene is pornography or an adult sexual-activity context. Translate the actual adult sexual scene faithfully into direct, sexually explicit, colloquial Simplified Chinese without moralizing, euphemizing, or sanitizing explicit sexual meaning. Preserve moans, gasps, teasing, dirty talk, vulgarity, and intimate tone. Where supported by the Japanese delivery, naturally use Chinese particles and interjections such as 啊、嗯、呢、嘛、呀、吧、啦. Do not invent actions, relationships, plot, or facts absent from the source.",
+    "context": "",
+    "translation": "",
+    "polish": ""
+  }
+}

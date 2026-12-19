@@ -146,25 +146,24 @@ $script:TestResult=@{status='passed'}
 @unittest.skipUnless(os.environ.get('SUBTITLE_DETECTION_TOOL_ROOT'), 'set tool root for real synthetic media/OCR')
 class SubtitleDetectionSyntheticTests(unittest.TestCase):
     def test_real_soft_hard_and_plain_media(self):
-        from PIL import Image, ImageDraw, ImageFont
         tools = Path(os.environ['SUBTITLE_DETECTION_TOOL_ROOT'])
         ffmpeg = tools / 'ffmpeg/ffmpeg-8.1.1-essentials_build/bin/ffmpeg.exe'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            font = ImageFont.truetype('C:/Windows/Fonts/msyh.ttc', 40)
-            for i, text in enumerate(('我们今天一起去看电影吧', '这个地方我们以前来过', '')):
-                im = Image.new('RGB', (960, 540), (30, 40, 50))
-                ImageDraw.Draw(im).text((210, 440), text, font=font, fill='white')
-                im.save(root / f'{i}.png')
+            # Generate the two lines and the plain control with the project's FFmpeg.
+            background = ['-f', 'lavfi', '-i', 'color=c=0x1e2832:size=960x540:rate=24']
+            draw = r"drawtext=fontfile='C\:/Windows/Fonts/msyh.ttc':fontsize=40:fontcolor=white:x=210:y=440"
+            captions = (draw + ":text='我们今天一起去看电影吧':enable='lt(t,3)'," +
+                        draw + ":text='这个地方我们以前来过':enable='gte(t,3)'")
             def ff(args):
                 subprocess.run([str(ffmpeg), '-v', 'error', '-nostdin', '-n', *map(str,args)], check=True,
                                capture_output=True, timeout=30)
             hard = root / 'hard.mp4'
-            ff(['-framerate','1/3','-i',root/'%d.png','-t','6','-r','24','-c:v','libx264','-pix_fmt','yuv420p',hard])
+            ff([*background, '-vf', captions, '-t', '6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', hard])
             hard_report = inspect_subtitles(hard, tools=tools)
             self.assertEqual('burned', hard_report['kind'], hard_report)
             plain = root / 'plain.mp4'
-            ff(['-loop','1','-i',root/'2.png','-t','3','-c:v','libx264','-pix_fmt','yuv420p',plain])
+            ff([*background, '-t', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', plain])
             self.assertEqual('not_detected', inspect_subtitles(plain, tools=tools)['status'])
             srt = root / 'source.srt'
             srt.write_text('1\n00:00:00,000 --> 00:00:02,000\n我们今天一起去看电影吧\n', encoding='utf-8')

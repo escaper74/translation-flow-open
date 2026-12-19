@@ -53,7 +53,7 @@ class SrtDesktopTests(unittest.TestCase):
         self.assertNotIn("fake-unused-key", output.getvalue())
         return status, events, provider
 
-    def test_seven_providers_publish_srt_events_and_resume_without_provider(self):
+    def test_all_providers_publish_srt_events_and_resume_without_provider(self):
         for name in (*API_PROVIDERS, "codex"):
             with self.subTest(provider=name), tempfile.TemporaryDirectory() as raw:
                 path, request = self.request(Path(raw), name)
@@ -76,6 +76,30 @@ class SrtDesktopTests(unittest.TestCase):
                 self.assertEqual(len(provider.calls), calls)
                 self.assertNotIn("fake-unused-key", "".join(
                     p.read_text(encoding="utf-8") for p in path.parent.rglob("*.json")))
+
+    def test_custom_prompt_snapshot_survives_resume_and_scopes_each_phase(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path, config = self.request(Path(raw))
+            config["prompt"] = dict(style="通用甲", context="语境乙", translation="初译丙", polish="精修丁")
+            path.write_text(json.dumps(config), encoding="utf-8")
+            status, events, provider = self.call(path)
+            self.assertEqual(status, 0, events)
+            messages = [json.dumps(call, ensure_ascii=False) for call in provider.calls]
+            self.assertTrue(all("通用甲" in item for item in messages))
+            for cue, target in zip(("语境乙", "初译丙", "精修丁"), messages):
+                self.assertIn(cue, target)
+                self.assertEqual(1, sum(cue in m for m in messages))
+            self.assertNotIn("通用甲", json.dumps(events, ensure_ascii=False))
+            status, _, reused = self.call(path, key=False)
+            self.assertEqual((0, []), (status, reused.calls))
+            config["prompt"]["polish"] = "新风格"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            status, _, changed = self.call(path)
+            self.assertEqual((1, []), (status, changed.calls))
+            config["prompt"]["api_key"] = "invalid"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                srt_desktop.load_request(path)
 
     def test_invalid_request_rejected_before_cli(self):
         for mutation in (lambda v: v.update(api_key="do-not-log"),

@@ -51,6 +51,7 @@ Add-Type -AssemblyName System.Windows.Forms
 . (Join-Path $PSScriptRoot "TranslationFlowUiSummary.ps1")
 . (Join-Path $PSScriptRoot "TranslationFlowTaskCenter.ps1")
 . (Join-Path $PSScriptRoot "TranslationFlowProvider.ps1")
+. (Join-Path $PSScriptRoot "TranslationFlowPrompts.ps1")
 . (Join-Path $PSScriptRoot "TranslationFlowDesign.ps1")
 . (Join-Path $PSScriptRoot "TranslationFlowPresentation.ps1")
 . (Join-Path $PSScriptRoot "TranslationFlowQueueUi.ps1")
@@ -127,6 +128,7 @@ $RefreshCodexStatusButton = Get-Control "RefreshCodexStatusButton"
 $LoginCodexButton = Get-Control "LoginCodexButton"
 $InstallCodexButton = Get-Control "InstallCodexButton"
 $PreparationText = Get-Control "PreparationText"
+$CancelAccessRetryButton = Get-Control "CancelAccessRetryButton"
 $StopRunButton = Get-Control "StopRunButton"
 $OutputFormatBox = Get-Control "OutputFormatBox"
 $OutputFormatPanel = Get-Control "OutputFormatPanel"
@@ -220,7 +222,7 @@ if ($ValidateOnly) {
         asr_a_models = @("large-v3-turbo", "large-v3")
         codex_original_picture_only = $false
         backends = @("translation_flow.cli", "full_workflow.cli", "full_workflow.picture_cli", "video_enhancement.cli", "media_planning.cli", "translation_flow.srt_desktop")
-        subtitle_providers = @("codex","deepseek","qwen","kimi","openai","anthropic","gemini")
+        subtitle_providers = @($ProviderBox.Items | ForEach-Object { [string]$_.Tag })
         ui_summary_contract = 1
         task_center_contract = 1
         mp4_delivery_contract = 1
@@ -400,6 +402,9 @@ function Set-FailureSummary([string]$RawMessage) {
     $RunStateText.Text = $guidance.title
     $StageText.Text = $guidance.summary
     $RecoverySummaryText.Text = $guidance.next_step
+    if ($guidance.title -in @('无法保存进度，请检查磁盘','无法读写任务文件') -and $script:CurrentRequestPath) {
+        $RecoverySummaryText.Text += '  保存目录 ' + [IO.Path]::GetDirectoryName($script:CurrentRequestPath)
+    }
     $detail=Get-Control 'FailureDetailText'
     $detail.Text=$RawMessage
     $detail.Visibility=$(if([string]::IsNullOrWhiteSpace($RawMessage)){'Collapsed'}else{'Visible'})
@@ -637,6 +642,7 @@ function Show-SelectedTaskDetail {
 function Set-InputEnabled([bool]$Enabled) {
     if ($null -ne $script:AccessBridge) { $Enabled=$false }
     $LoginCodexButton.IsEnabled=$Enabled -and $script:CodexStatus -ne 'checking'
+    (Get-Control 'PromptSettingsButton').IsEnabled = $Enabled
     $InstallCodexButton.IsEnabled=$Enabled
     $ModelBox.IsEnabled = $Enabled
     $EndpointBox.IsEnabled = $Enabled
@@ -743,6 +749,9 @@ function Test-RunInputs {
         return "请输入本次所选服务的 API Key。"
     }
     $profile = $ProfileBox.SelectedItem
+    if ($script:ActivePrompt -and $ApiKeyBox.Password -and (Get-PromptIdentity $script:ActivePrompt).Contains($ApiKeyBox.Password)) {
+        return '请从提示词中移除 API Key。'
+    }
     if ($null -eq $profile -or @("normal", "adult_direct") -notcontains [string]$profile.Tag) {
         return "请选择有效的翻译模式。"
     }
@@ -763,7 +772,7 @@ function Resolve-TranslationPython {
     if ([IO.File]::Exists($bundledPython)) { return $bundledPython }
     $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $pythonCommand) { return $pythonCommand.Source }
-    throw "未找到 Python。请使用 -PythonPath 指定本地 python.exe。"
+    throw "未找到 Python。请打开设置 → 模型与本地工具 → 本地工具，指定 python.exe 后重新检测。"
 }
 
 function Start-CodexStatusCheck {
@@ -1222,6 +1231,12 @@ function Finalize-Result {
     $mp4Stage = Get-JsonProperty $stages "mp4_delivery" $null
     if ([string](Get-JsonProperty $mp4Stage "status" "") -eq "failed") {
         Complete-Run $true "正式 MKV 已通过技术检查；追加 MP4 未交付，可按原任务继续重试。"
+        $RunStateText.Text = 'MKV 已完成，MP4 未导出'
+        $StageText.Text = '可以先播放 MKV。补导出只转换封装格式。'
+        $RecoverySummaryText.Text = [string](Get-JsonProperty $mp4Stage 'error' '请确认保存目录有足够空间。')
+        $RetryRunButton.Content = '只补 MP4'
+        $RetryRunButton.Tag = $mkvPath
+        $RetryRunButton.Visibility = 'Visible'
         return
     }
     Complete-Run $true "中文字幕、MKV 和技术报告均已存在。请实际播放并判断翻译、同步和观看体验。"
@@ -1241,6 +1256,8 @@ function Start-ConfirmedRun {
         "$($settings.EndpointProfile)`n$($settings.MaxOutputTokens)"
     } else { "" })
     if ($runTranslationSR) { $variant += "`nsr-v1-$($SuperResolutionHeightBox.SelectedItem.Tag)" }
+    $usePrompt = $script:ActivePrompt -and -not ($runMediaRepackage -or $runPicture -or $runSR)
+    if ($usePrompt) { $variant += "`nprompt=$(Get-PromptIdentity $script:ActivePrompt)" }
     if ($runSR) {
         $outputTarget = Get-SelectedOutputTarget
         $height = [int]$SuperResolutionHeightBox.SelectedItem.Tag
@@ -1355,6 +1372,7 @@ function Start-ConfirmedRun {
         $request.provider["max_output_tokens"] = $settings.MaxOutputTokens
         $request.consent["provider"] = $settings.Id
     }
+    if ($usePrompt) { $request['prompt'] = $script:ActivePrompt }
     $recordDir = Join-Path $outputDir (Join-Path $recordRoot $jobId)
     $script:PendingSrtRequestPath = ""
     [IO.Directory]::CreateDirectory($recordDir) | Out-Null
@@ -1483,6 +1501,11 @@ function Begin-ConfiguredRun {
     if ((Get-SelectedTaskMode) -in @('translation', 'translation_picture_final', 'translation_super_resolution')) {
         $ConsentDetailText.Text += " 翻译前会用同一服务检查重复文本，明确的重复幻觉可移除，其余保留继续。"
     }
+    if ($script:ActivePrompt) {
+        $ConsentDetailText.Text += " 本次还将发送选定的提示词，任务记录会保存本次使用的文本。"
+    } elseif ($script:PromptWarning) {
+        $ConsentDetailText.Text += " " + $script:PromptWarning
+    }
     if ((Get-SelectedTaskMode) -eq "srt_translation") {
         $ConsentDetailText.Text += " 本次输入为已有 SRT，只交付中文字幕与报告，不执行音频识别或封装。"
     }
@@ -1491,7 +1514,7 @@ function Begin-ConfiguredRun {
     }
     if (Test-QueueSessionKeyAvailable) { $ConsentDetailText.Text += "`n后台仍保留本次 Key，可以直接继续。" }
     if (-not $script:RestoringTask -and -not $script:PendingQueueResumeId -and -not $script:PendingSrtRequestPath) {
-        $ConsentDetailText.Text += "`n开始前先发送一次固定公开测试词，检查所选服务响应；不含文件内容，会消耗少量账户额度。检查失败不会开始处理影片。"
+        $ConsentDetailText.Text += "`n开始前会用固定公开测试词检查服务，临时故障时最多自动重试一次。测试不含文件内容，会消耗少量账户额度。检查失败不会启动任务。"
     }
     $ConsentOverlay.Visibility = [Windows.Visibility]::Visible
 }
@@ -1545,7 +1568,17 @@ $ProviderBox.Add_SelectionChanged({
 })
 $EndpointBox.Add_SelectionChanged({ if (-not $script:IsRunning) { $ApiKeyBox.Clear() } })
 $RefreshCodexStatusButton.Add_Click({ Start-CodexStatusCheck })
+$DiagnosticsText = Get-Control "DiagnosticsText"
+(Get-Control "DiagnosticsButton").Add_Click({ Start-DesktopAccess 'diagnostics' })
 $LoginCodexButton.Add_Click({ Start-DesktopAccess 'login' })
+$CancelAccessRetryButton.Add_Click({
+    if ($null -eq $script:AccessBridge -or $null -eq $script:AccessWait) { return }
+    $script:AccessCancelled=$true
+    $script:AccessWait=$null
+    $CancelAccessRetryButton.Visibility='Collapsed'
+    $PreparationText.Text='正在取消检查…'
+    $script:AccessBridge.CancelReadiness()
+})
 $InstallCodexButton.Add_Click({ Start-Process 'https://learn.chatgpt.com/docs/codex/cli' })
 $StopRunButton.Add_Click({
     if ($script:QueueEnabled -and $script:CurrentQueueId) {
@@ -1567,6 +1600,8 @@ $RefreshTaskCenterButton.Add_Click({ Refresh-TaskCenter })
 $ResumeTaskButton.Add_Click({
     $selected = $TaskHistoryGrid.SelectedItem
     if ($null -eq $selected) { return }
+    $retryMkv = [string](Get-JsonProperty $selected 'Mp4RetrySource' '')
+    if ($retryMkv) { Start-Mp4OnlyRetry $retryMkv; return }
     if (-not (Start-TaskDraft)) { return }
     Set-UiPage 'setup'
     try {
@@ -1579,7 +1614,7 @@ $ResumeTaskButton.Add_Click({
         $SelectedFilesText.Visibility = 'Collapsed'
         $script:PendingQueueResumeId = ''
         if ($script:QueueEnabled -and $null -ne $script:QueueSnapshot) {
-            $queueMatch = @($script:QueueSnapshot.items | Where-Object { $_.request_path -eq $resume.RequestPath -and ((Test-QueueItemPaused $_) -or $_.status -in @('stopped','failed','interrupted')) })
+            $queueMatch = @($script:QueueSnapshot.items | Where-Object { $_.request_path -eq $resume.RequestPath -and ((Test-QueueItemPaused $_) -or $_.status -in @('stopped','failed','interrupted','blocked')) })
             if ($queueMatch.Count) { $script:PendingQueueResumeId = $queueMatch[0].id }
         }
         Select-ComboBoxItemByTag $TaskModeBox $resume.TaskMode
@@ -1594,6 +1629,7 @@ $ResumeTaskButton.Add_Click({
                 $TokenCapBox.Text = [string]$restored.MaxOutputTokens
             }
             Select-ComboBoxItemByTag $ProfileBox $resume.ProfileId
+            Set-ActivePrompt $resume.Prompt
         }
         Select-ComboBoxItemByTag $OutputFormatBox $resume.OutputTarget
         Select-ComboBoxItemByTag $SuperResolutionHeightBox ([string]$resume.SuperResolutionHeight)
@@ -1681,6 +1717,7 @@ $OpenOutputButton.Add_Click({
 
 
 $InputVideoBox.Add_TextChanged({
+    if (-not $script:QueueSubmitting -and -not $script:CollectQueueRequests) { Update-StorageHint }
     $hasFile = -not [string]::IsNullOrWhiteSpace($InputVideoBox.Text)
     $DropTitle.ToolTip = $InputVideoBox.Text
     $DropTitle.Text = $(if ($hasFile) { [IO.Path]::GetFileName($InputVideoBox.Text) } elseif ((Get-SelectedTaskMode) -eq 'media_repackage') { '把已有字幕的视频拖到这里' } else { '把视频或字幕文件拖到这里' })
@@ -1708,7 +1745,22 @@ $ShowTasksButton.Add_Click({ Refresh-TaskCenter; Set-UiPage 'tasks' })
 $ShowLibraryButton.Add_Click({ Show-DeliveryLibrary })
 $Window.FindName('BeautyPlayerButton').Add_Click({ Show-BeautyPlayer })
 $BackFromTasksButton.Add_Click({ Set-UiPage $(if ($script:CurrentRequestPath) { 'run' } else { 'setup' }) })
+function Start-Mp4OnlyRetry([string]$Mkv) {
+    # A completed subtitle job stays completed. Reuse the local repackage entry
+    # so this button can never dispatch ASR, a translation request or a GPU job.
+    if (-not [IO.File]::Exists($Mkv)) { $RecoverySummaryText.Text = '找不到已完成的 MKV，请确认文件位置。'; return }
+    if (-not (Start-TaskDraft)) { return }
+    $script:PendingQueueResumeId = ''; $script:PendingSrtRequestPath = ''
+    $script:SelectedFiles = @($Mkv)
+    Select-ComboBoxItemByTag $TaskModeBox 'media_repackage'
+    Select-ComboBoxItemByTag $OutputFormatBox 'mp4'
+    $OutputDirectoryBox.Text = [IO.Path]::GetDirectoryName($Mkv)
+    Set-SelectedVideo $Mkv
+    Begin-ConfiguredRun
+}
+
 $RetryRunButton.Add_Click({
+    if ($RetryRunButton.Tag) { Start-Mp4OnlyRetry ([string]$RetryRunButton.Tag); return }
     if ($script:QueueEnabled -and $script:CurrentQueueId) {
         $row=@($QueueGrid.ItemsSource | Where-Object { $_.id -eq $script:CurrentQueueId })
         if ($row.Count) { $QueueGrid.SelectedItem=$row[0]; $ResumeQueueItemButton.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Button]::ClickEvent))); return }
@@ -1748,6 +1800,7 @@ $Window.Add_Closing({
 })
 
 Initialize-QueueUi
+Initialize-PromptEditor
 Initialize-SubtitleImport
 $BackgroundButton.Add_Click({ if ($script:QueueEnabled) { $Window.Close() } })
 $PauseQueueButton.Add_Click({ try { [void](Start-QueueCall @{action='pause'}) } catch { $QueueStatusText.Text=$_.Exception.Message } })
@@ -1764,7 +1817,7 @@ $ViewQueueItemButton.Add_Click({
 $ResumeQueueItemButton.Add_Click({
     if ($null -eq $QueueGrid.SelectedItem) { return }
     $queueItem=$QueueGrid.SelectedItem.Item
-    if (-not (Test-QueueItemPaused $queueItem) -and $queueItem.status -notin @('stopped','failed','interrupted')) { $QueueStatusText.Text='请选择已暂停或未完成的任务。'; return }
+    if (-not (Test-QueueItemPaused $queueItem) -and $queueItem.status -notin @('stopped','failed','interrupted','blocked')) { $QueueStatusText.Text='请选择已暂停或未完成的任务。'; return }
     try {
         $request=[IO.File]::ReadAllText($queueItem.request_path, [Text.Encoding]::UTF8) | ConvertFrom-Json
         $OutputDirectoryBox.Text=[string]$request.output_dir

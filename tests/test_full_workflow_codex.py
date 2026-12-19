@@ -102,9 +102,19 @@ class FullWorkflowCodexTests(unittest.TestCase):
             self.assertEqual(1, calls.count("final_mux"))
             self.assertEqual(1, calls.count("mp4_delivery"))
             original_calls = len(FakeCodex.calls)
+            review = json.loads(Path(pointer["report_path"]).read_text(encoding="utf-8"))
+            self.assertTrue(review["warnings"])
+            checkpoint = len(runner.events.events_path.read_text(encoding="utf-8").splitlines())
             resumed = self.runner(root, calls, mp4=True, provider=Mock(side_effect=AssertionError("no CLI")),
                                   asr=Mock(side_effect=AssertionError("no ASR"))).run()
             self.assertTrue(resumed["stages"]["translation"]["reused"])
+            lines = runner.events.events_path.read_text(encoding="utf-8").splitlines()
+            for attempt in (lines[:checkpoint], lines[checkpoint:]):
+                notices = [e["message"] for e in map(json.loads, attempt) if e.get("code") == "TRANSLATION_WARNING"]
+                self.assertEqual(review["warnings"], notices)
+            for output in (result, resumed):
+                for message in review["warnings"]:
+                    self.assertEqual(1, output["warnings"].count(message))
             self.assertEqual(original_calls, len(FakeCodex.calls))
             self.assertEqual(1, calls.count("final_mux"))
             self.assertEqual(1, calls.count("mp4_delivery"))

@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 
+from tests import HIDDEN_WPF_FIXTURE, QUEUE_FIXTURE_PYTHON
 from translation_flow.queue_cli import rpc
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,12 +28,7 @@ class FrontendPresentationTests(unittest.TestCase):
             source = source.replace('[void]$Window.ShowDialog()', 'function Start-CheckedBatch { Start-AuthorizedBatch }\n[void]$Window.ShowDialog()')
         if mock_import:
             source = source.replace('[void]$Window.ShowDialog()', 'function Start-SubtitleImportCheck {}\n[void]$Window.ShowDialog()')
-        injection = r'''
-$Window.ShowInTaskbar=$false
-$Window.ShowActivated=$false
-$Window.WindowStartupLocation='Manual'
-$Window.Left=-10000
-$Window.Top=-10000
+        injection = HIDDEN_WPF_FIXTURE + r'''
 $script:TestResult=$null
 $script:TestStep=0
 $script:TestStarted=[DateTime]::UtcNow
@@ -58,8 +54,10 @@ $script:TestResult|ConvertTo-Json -Depth 5 -Compress
             source = source.replace('$ErrorActionPreference = "Stop"', '$ErrorActionPreference = "Stop"\n[Console]::InputEncoding=New-Object System.Text.UTF8Encoding($true)')
         script = directory / f"ui-{time.time_ns()}.ps1"
         script.write_text(source, encoding="utf-8-sig")
+        # Never mix real jobs from the user's Videos folder with fixture task cards.
         args = ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", str(script),
-                "-ProjectRoot", str(project or directory), "-PythonPath", sys.executable]
+                "-ProjectRoot", str(project or directory), "-PythonPath", sys.executable,
+                "-OutputDirectory", str(directory / "test-output")]
         if state:
             args += ["-QueueStateDirectory", str(state)]
         result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40)
@@ -83,7 +81,7 @@ $script:TestResult|ConvertTo-Json -Depth 5 -Compress
         workers = []
 
         def start():
-            worker = subprocess.Popen([sys.executable, str(fixture), "serve", str(state)],
+            worker = subprocess.Popen([QUEUE_FIXTURE_PYTHON, str(fixture), "serve", str(state)],
                 cwd=project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             workers.append(worker)
@@ -362,6 +360,58 @@ if ($null -ne $script:Bridge) { throw 'theme test started a backend' }
 $script:TestResult=@{status='passed'}
 ''')
 
+    def test_local_diagnosis_button_copies_only_the_summary_and_never_starts_a_job(self):
+        with tempfile.TemporaryDirectory(prefix="本机 自检-") as raw:
+            root = Path(raw)
+            for module in ("translation_flow", "jasna_picture"):
+                shutil.copytree(ROOT / "src" / module, root / "src" / module,
+                                ignore=shutil.ignore_patterns("__pycache__", "queue_cli.py"))
+            self.run_ui(root, r"""
+if ($script:TestStep -eq 0) {
+    function script:Copy-DiagnosticSummary([string]$Text) { $script:CopiedDiagnostic=$Text }
+    Select-ComboBoxItemByTag $TaskModeBox 'picture_only'
+    $OutputDirectoryBox.Text=$ProjectRoot
+    $ToolRootBox.Text=Join-Path $ProjectRoot 'empty tools'
+    $path=Join-Path $ProjectRoot 'input sample.mp4'
+    [IO.File]::WriteAllText($path, 'fixture')
+    $InputVideoBox.Text=$path
+    if ((Get-Control 'StorageHintText').Text -notmatch '输入 7 B.*目标盘可用') {throw 'missing storage hint'}
+    $JasnaPathBox.Text=''
+    $script:CopiedDiagnostic=''
+    (Get-Control 'DiagnosticsButton').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+    $script:TestStep=1
+    return
+}
+if ($null -ne $script:AccessBridge) {return}
+if ($script:CopiedDiagnostic -notmatch 'TensorRT' -or $script:CopiedDiagnostic -notmatch '可写') {throw $DiagnosticsText.Text}
+if ($script:CopiedDiagnostic.Contains($ProjectRoot) -or $script:CopiedDiagnostic.Contains('empty tools')) {throw 'private path leaked'}
+if ($script:IsRunning -or $script:QueueSubmitting -or $script:CopiedDiagnostic -match 'Whisper') {throw 'wrong mode or submitted'}
+$script:TestResult=@{status='passed'}
+""", mock_readiness=False)
+
+    def test_queue_cards_separate_recent_outputs_held_jobs_and_old_failures(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.run_ui(Path(raw), r"""
+function New-CardItem($id,$state) {
+    [pscustomobject]@{id=$id;request_path="$id/request.json";source="$id.mp4";mode='translation';status=$state;progress=0;
+        outputs=[pscustomobject]@{final_mkv="$id.mkv"};message='等待重新登录 ChatGPT'}
+}
+$items=@((New-CardItem 'old' 'failed'),(New-CardItem 'a' 'completed'),(New-CardItem 'b' 'failed'),
+         (New-CardItem 'c' 'blocked'),(New-CardItem 'd' 'blocked'),(New-CardItem 'e' 'completed'))
+$queue=[pscustomobject]@{items=$items;paused=$false;project_root=$ProjectRoot;submission=[pscustomobject]@{added=@('a','b','c','d','e');existing=@()}}
+Apply-QueueSnapshot ([pscustomobject]@{Queue=$queue;Watched=$null;Events=@()})
+if ($QueueStatusText.Text -notmatch '已完成 2.*待处理 2.*失败 1') {throw $QueueStatusText.Text}
+if ((Get-Control 'BatchDoneHost').Children.Count -ne 2) {throw 'incorrect output group'}
+if ((Get-Control 'BatchDoneHost').Children[0].FindName('Buttons').Children[0].ToolTip -ne 'a.mkv') {throw 'wrong file'}
+$blocked=(Get-Control 'RecoverTasksHost').Children[2]
+if ($blocked.FindName('Status').Text -notmatch '登录') {throw 'missing recovery reason'}
+if ($blocked.FindName('Buttons').Children[0].Content -ne '核对后继续') {throw 'missing resume button'}
+$queue.items=@($items[1],$items[5]);$queue.paused=$true
+Apply-QueueSnapshot ([pscustomobject]@{Queue=$queue;Watched=$null;Events=@()})
+if ($QueueStatusText.Text -match '暂停' -or $QueueStatusText.Text -notmatch '已完成 2') {throw 'idle restart looks paused'}
+$script:TestResult=@{status='passed'}
+""")
+
     def test_task_cards_route_actions_by_id_and_asr_has_no_fake_percent(self):
         with tempfile.TemporaryDirectory() as raw:
             self.run_ui(Path(raw), r'''
@@ -473,6 +523,12 @@ if ($RunStateText.Text -ne '整理字幕' -or -not $ProgressBar.IsIndeterminate 
 $count.phase='completed';$row.stage='asr_c'
 Apply-QueueSnapshot $reply
 if ($RunStateText.Text -ne '辅助识别' -or $ProgressText.Text -ne '识别中') { throw 'auxiliary ASR inherited primary count' }
+$asrEvent=[pscustomobject]@{event='stage_progress';stage='asr_c';unit='seconds';completed_units=3665;total_units=9149}
+$row.work_progress | Add-Member NoteProperty translation_flow (Get-UiSubtitleProgressState $asrEvent)
+Apply-QueueSnapshot $reply
+if ($ProgressText.Text -ne '01:01:05 / 02:32:29' -or $RunStateText.Text -ne '辅助识别') { throw 'no auxiliary timeline after reconnect' }
+if ($QueueGrid.ItemsSource[0].ProgressLabel -ne $ProgressText.Text -or $ProgressBar.IsIndeterminate) {throw 'missing auxiliary progress'}
+if ($script:CompletedEvent -or $StageText.Text -notmatch '对白') { throw 'position is not a completion event' }
 Reset-RunPresentation
 if ($null -ne $script:AsrWorkProgress) { throw 'new run inherited ASR count' }
 $script:TestResult=@{status='passed'}
@@ -487,18 +543,30 @@ $script:LastSeq=0
 $script:IsRunning=$true
 Reset-RunSummary
 Reset-RunPresentation
-function Send-SegmentEvent($Name, $Stage, $Done, $Phase) {
+function Send-SegmentEvent($Name, $Stage, $Done, $Phase, $Frames) {
     $event=[pscustomobject]@{schema_version=1;job_id=$script:CurrentJobId;seq=($script:LastSeq+1);event=$Name;stage=$Stage;timestamp_utc=[DateTimeOffset]::UtcNow.ToString('o')}
     if ($null -ne $Done) { $event | Add-Member -NotePropertyMembers @{completed_units=$Done;total_units=4;unit='segments';phase=$Phase} }
+    if ($Frames) { $event | Add-Member -NotePropertyMembers @{processed_frames=$Frames} }
     Handle-BackendEvent $event
 }
 Send-SegmentEvent 'job_started' '' $null ''
+$script:LastProgressAt=[DateTimeOffset]::UtcNow.AddMinutes(-3)
+Send-SegmentEvent 'stage_progress' 'picture_workflow' 0 'segments' 15016
+if ($ProgressText.Text -ne '画面 0 / 4 段' -or $StageText.Text -notmatch '第 1 段.*15016 帧' -or (Get-Control 'RunNoticeText').Visibility -ne 'Collapsed') {throw 'frame evidence missing or mistaken for a completed segment'}
 Send-SegmentEvent 'stage_progress' 'picture_workflow' 1 'segments'
 if ($ProgressText.Text -ne '画面 1 / 4 段' -or $StageText.Text -ne '画面 1 / 4 段' -or $RunStateText.Text -ne '处理画面') { throw 'structured count missing' }
 Send-SegmentEvent 'stage_started' 'polish' $null ''
 Set-ProgressValue 60
 if ($ProgressText.Text -ne '画面 1 / 4 段' -or (Get-Control 'ProgressCaption').Text -ne '画面进度' -or $RunStateText.Text -ne '处理画面 · 润色字幕') { throw 'parallel status and picture progress disagree' }
+$at=[DateTimeOffset]::UtcNow
+Update-LivePresentation ([pscustomobject]@{event='stage_progress';stage='polish';detail='1/10';timestamp_utc=$at.AddSeconds(-30).ToString('o')})
+Send-SegmentEvent 'stage_progress' 'picture_workflow' 1 'segments' 1200
+$script:LastActiveStage='picture_workflow' # Queue snapshot follows the most recent event.
+Update-LivePresentation ([pscustomobject]@{event='stage_progress';stage='polish';detail='2/10';timestamp_utc=$at.ToString('o')})
+Send-SegmentEvent 'stage_progress' 'picture_workflow' 1 'segments' 3100
+if ($script:EtaRange -notmatch '分钟' -or (Get-Control 'EtaLabel').Text -notmatch '字幕') { throw 'frame samples interrupted the independent subtitle estimate' }
 Send-SegmentEvent 'stage_completed' 'translation_flow' $null ''
+if ($script:EtaRange) { throw 'subtitle time left visible after translation ended' }
 if ($RunStateText.Text -ne '处理画面 · 字幕已完成') { throw 'subtitle completion is still labelled as translating' }
 Send-SegmentEvent 'stage_progress' 'picture_workflow' 4 'assembling'
 if ($StageText.Text -notmatch '正在拼接' -or $null -ne $script:CompletedEvent) { throw 'all segments confused with job completion' }
@@ -533,6 +601,280 @@ $row.PSObject.Properties.Remove('work_progress')
 Send-SegmentEvent 'stage_progress' 'picture_workflow' 1 'segments'
 Apply-QueueSnapshot $reply
 if ($ProgressText.Text -ne '画面 1 / 4 段') { throw 'older worker snapshot erased live event counts' }
+$script:TestResult=@{status='passed'}
+''')
+
+    def test_prompt_edit_copy_restore_and_task_identity(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.run_ui(Path(raw), r'''
+$script:PromptLibraryPath=Join-Path $ProjectRoot 'saved/prompts.json'
+$path=Join-Path $ProjectRoot 'sample.srt'
+[IO.File]::WriteAllText($path,"1`n00:00:00,000 --> 00:00:02,000`nHello`n")
+$InputVideoBox.Text=$path
+$OutputDirectoryBox.Text=$ProjectRoot
+Select-ComboBoxItemByTag $TaskModeBox 'srt_translation'
+function Press-TestButton($name) { (Get-Control $name).RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)) }
+$script:CollectQueueRequests=$true
+Start-ConfirmedRun
+Press-TestButton 'PromptSettingsButton'
+if ((Get-Control 'PromptOverlay').Visibility -ne 'Visible') { throw $InputErrorText.Text }
+if (-not (Get-Control 'PromptStyleBox').Text) { throw 'no official preset' }
+(Get-Control 'PromptStyleBox').Text='测试风格'
+(Get-Control 'PromptContextBox').Text='角色表'
+(Get-Control 'PromptPolishBox').Text='保留口吻'
+(Get-Control 'PromptNameBox').Text='第一个'
+Press-TestButton 'PromptApplyButton'
+if ($null -eq $script:ActivePrompt) { throw (Get-Control 'PromptErrorText').Text }
+Start-ConfirmedRun
+$savedPath=$script:CollectedQueueItems[1].request_path
+if ($savedPath -eq $script:CollectedQueueItems[0].request_path) {throw 'two prompt versions collided'}
+$resume=Get-TaskCenterResumeRequest $savedPath
+if ($resume.Prompt.context -ne '角色表') {throw 'missing snapshot'}
+Show-PromptEditor
+(Get-Control 'PromptPolishBox').Text='修改后'
+(Get-Control 'PromptNameBox').Text='第二个'
+Save-PromptSelection
+if ($script:ActivePrompt.polish -ne '修改后') {throw 'not saved'}
+$script:PendingSrtRequestPath=$savedPath
+if ((Test-QueueResumeSettings) -notmatch '原设置') { throw 'overwriting an SRT history entry with a new prompt' }
+Show-PromptEditor
+Press-TestButton 'PromptResetButton'
+Press-TestButton 'PromptApplyButton'
+if ($null -ne $script:ActivePrompt) {throw 'reset did not restore original identity'}
+Show-PromptEditor
+(Get-Control 'PromptPresetBox').SelectedIndex=1
+Press-TestButton 'PromptApplyButton'
+if ($script:ActivePrompt.polish -ne '保留口吻') {throw 'saved preset did not reload'}
+if (Test-QueueResumeSettings) { throw 'identical SRT history prompt rejected' }
+Start-ConfirmedRun
+if ($script:CollectedQueueItems[2].request_path -ne $savedPath) {throw 'preset did not restore stable job id'}
+$script:TestResult=@{status='passed'}
+''')
+
+    def test_official_prompt_update_only_affects_new_desktop_tasks(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            folder = root / "src/translation_flow/translation"
+            folder.mkdir(parents=True)
+            preset = dict(style="新版风格", context="新版语境", translation="", polish="")
+            (folder / "prompts.json").write_text(
+                json.dumps(dict(normal=preset, adult_direct=preset)), encoding="utf-8")
+            self.run_ui(root, r'''
+$script:PromptLibraryPath=Join-Path $ProjectRoot 'saved/prompts.json'
+$path=Join-Path $ProjectRoot 'sample.srt'
+[IO.File]::WriteAllText($path,"1`n00:00:00,000 --> 00:00:02,000`nHello`n")
+$InputVideoBox.Text=$path
+$OutputDirectoryBox.Text=$ProjectRoot
+Select-ComboBoxItemByTag $TaskModeBox 'srt_translation'
+$script:CollectQueueRequests=$true
+Start-ConfirmedRun
+$new=Get-TaskCenterResumeRequest $script:CollectedQueueItems[0].request_path
+if ($null -eq $new.Prompt -or $new.Prompt.context -ne '新版语境') { throw 'new official text not pinned' }
+Set-ActivePrompt $null
+Start-ConfirmedRun
+if ($script:CollectedQueueItems[0].request_path -eq $script:CollectedQueueItems[1].request_path) {throw 'v1 collision'}
+Show-PromptEditor
+if ((Get-Control 'PromptStyleBox').Text -eq '新版风格') {throw 'old task inherited new default'}
+(Get-Control 'PromptResetButton').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+Save-PromptSelection
+if ($script:ActivePrompt.context -ne '新版语境') {throw 'official reset lost task identity'}
+$script:TestResult=@{status='passed'}
+''')
+
+    def test_invalid_published_preset_keeps_window_usable_with_notice(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            folder = root / "src/translation_flow/translation"
+            folder.mkdir(parents=True)
+            (folder / "prompts.json").write_text('{"normal": {}}', encoding="utf-8")
+            self.run_ui(root, r'''
+$script:PromptLibraryPath=Join-Path $ProjectRoot 'saved/prompts.json'
+Show-PromptEditor
+if ((Get-Control 'PromptErrorText').Text -notmatch 'v1' -or -not (Get-Control 'PromptStyleBox').Text) {throw 'fallback missing'}
+$script:TestResult=@{status='passed'}
+''')
+
+    def _prepare_preflight_retry(self, root):
+        package = root / "src/translation_flow"
+        shutil.copytree(ROOT / "src/translation_flow", package, ignore=shutil.ignore_patterns("__pycache__", "queue_cli.py"))
+        script = package / "desktop_access.py"
+        source = script.read_text(encoding="utf-8")
+        before, marker, _ = source.partition('if __name__ == "__main__":')
+        self.assertTrue(marker)
+        script.write_text(before + r'''
+from .translation.provider import RetryableProviderError
+inspect_environment = lambda **options: {"checks": []}
+codex_status = lambda: {"status": "available"}
+class CodexProvider:
+    def __init__(self, **options):
+        pass
+    def chat(self, *args, **options):
+        first = not Path("probe-count").exists()
+        with open("probe-count", "a") as f:
+            f.write("x")
+        if not first:
+            return "OK"
+        error = RetryableProviderError("429")
+        error.retry_after_seconds = 5
+        raise error
+raise SystemExit(main())
+''', encoding="utf-8")
+
+    def test_utf8_preflight_retries_without_a_cancel_click_and_submits_once(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self._prepare_preflight_retry(root)
+            self.run_ui(root, r'''
+if ($script:TestStep -eq 0) {
+    $script:Submissions=0
+    function script:Start-AuthorizedBatch { $script:Submissions++ }
+    Select-ComboBoxItemByTag $TaskModeBox 'srt_translation'
+    $OutputDirectoryBox.Text=$ProjectRoot
+    Start-DesktopAccess 'check'
+    $script:TestStep=1
+    return
+}
+if ($null -ne $script:AccessBridge) {return}
+if ($script:Submissions -ne 1) {throw ('unexpected submissions: '+$script:Submissions+' '+$PreparationText.Text)}
+if ([IO.File]::ReadAllText((Join-Path $ProjectRoot 'probe-count')) -ne 'xx') {throw 'expected one retry'}
+$script:TestResult=@{status='passed'}
+''', mock_readiness=False, utf8_console=True)
+
+    def test_preflight_retry_counts_down_and_can_be_cancelled_before_submission(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self._prepare_preflight_retry(root)
+            self.run_ui(root, r'''
+if ($script:TestStep -eq 0) {
+    Select-ComboBoxItemByTag $TaskModeBox 'srt_translation'
+    $OutputDirectoryBox.Text=$ProjectRoot
+    Start-DesktopAccess 'check'
+    $script:TestStep=1
+    return
+}
+if ($script:TestStep -eq 1) {
+    if ($PreparationText.Text -notmatch '限流.*自动重试') {
+        if ($null -eq $script:AccessBridge) {throw $InputErrorText.Text}
+        return
+    }
+    $script:FirstWait=$PreparationText.Text
+    $script:TestStep=2
+    return
+}
+if ($script:TestStep -eq 2) {
+    if ($PreparationText.Text -eq $script:FirstWait) {return}
+    $cancel=Get-Control 'CancelAccessRetryButton'
+    if (-not $cancel.IsEnabled -or $cancel.Visibility -ne 'Visible') {throw 'no cancel action'}
+    $cancel.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+    $script:TestStep=3
+    return
+}
+if ($null -ne $script:AccessBridge) {return}
+if ($script:QueueSubmitting -or $script:IsRunning -or $PreparationText.Text -notmatch '已取消') {throw 'task submitted after cancel'}
+if ([IO.File]::ReadAllText((Join-Path $ProjectRoot 'probe-count')) -ne 'x') {throw 'unexpected extra probe'}
+$script:TestResult=@{status='passed'}
+''', mock_readiness=False, utf8_console=True)
+
+    def test_early_failure_stale_lane_and_elapsed_clock_survive_restart(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.run_ui(Path(raw), r'''
+$now=[DateTimeOffset]::UtcNow
+$picture=[pscustomobject]@{completed_units=6;total_units=13;unit='segments';phase='segments';last_progress_utc=$now.AddMinutes(-4).ToString('o')}
+$subtitle=[pscustomobject]@{stage='polish';phase='running';unit='cues';completed_units=1200;total_units=2318;last_progress_utc=$now.ToString('o')}
+$row=[pscustomobject]@{id='fixture';job_id='job';source='neutral.mp4';request_path=(Join-Path $ProjectRoot 'job/request.json');mode='translation_picture_final';provider='codex';status='running';stage='polish';progress=45;first_started_at=$now.AddMinutes(-68).ToUnixTimeSeconds();started_at=$now.AddSeconds(-5).ToUnixTimeSeconds();attempt_after_seq=12;work_progress=[pscustomobject]@{picture_workflow=$picture;translation_flow=$subtitle};retry_waits=[pscustomobject]@{};last_progress_utc=$now.ToString('o')}
+$prior=[pscustomobject]@{schema_version=1;job_id='job';event='job_failed';stage='picture_workflow';message='previous';seq=12;timestamp_utc=$now.AddSeconds(-5).ToString('o')}
+$started=[pscustomobject]@{schema_version=1;job_id='job';event='job_started';seq=13;timestamp_utc=$now.AddSeconds(-4).ToString('o')}
+$reply=[pscustomobject]@{Queue=[pscustomobject]@{project_root=$ProjectRoot;items=@($row);paused=$false};Watched=$row;Events=@($prior,$started)}
+Apply-QueueSnapshot $reply
+if ($null -ne $script:FailedEvent -or $ElapsedText.Text -notmatch '^1:08:') {throw "old failure or lost total duration $($ElapsedText.Text)"}
+if ((Get-Control 'RunNoticeText').Text -notmatch '画面.*上次进度') {throw 'subtitle progress hid picture stall'}
+$reply.Events=@()
+$picture.last_progress_utc=$now.ToString('o')
+$subtitle.last_progress_utc=$now.AddMinutes(-4).ToString('o')
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Text -notmatch '字幕.*上次进度') {throw 'picture progress hid subtitle stall'}
+$subtitle.last_progress_utc=$now.ToString('o')
+$row.retry_waits=[pscustomobject]@{picture=[pscustomobject]@{step='第 7 段';stage='picture_workflow';reason='picture_process';attempt=1;timestamp_utc=$now.ToString('o');delay_seconds=20}}
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Text -notmatch '第 7 段.*重试' -or (Get-Control 'EtaLabel').Text -eq '翻译服务') {throw 'wrong retry scope'}
+$row.retry_waits=[pscustomobject]@{}
+$picture.phase='failed'
+$picture | Add-Member failure '第 7 段已自动重试 1 次，工具退出码 9'
+Apply-QueueSnapshot $reply
+$text=(Get-Control 'RunNoticeText').Text
+if ($text -notmatch '退出码 9' -or $text -notmatch '字幕仍在继续' -or $text -notmatch '6 / 13 段') {throw "missing recovery detail $text"}
+$row | Add-Member restart_reason '后台进程异常退出（退出码 7）'
+$row | Add-Member auto_restarts 1
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Text -notmatch '退出码 7.*自动重启 1 次') {throw 'reconnected view lost automatic restart'}
+$row.status='failed'
+$row | Add-Member finished_at $now.AddMinutes(-2).ToUnixTimeSeconds()
+$row | Add-Member detail '第 7 段已自动重试 1 次，仍未完成。退出码 9'
+Apply-QueueSnapshot $reply
+if ($ElapsedText.Text -notmatch '^1:06:' -or $RunStateText.Text -notmatch '第 7 段') {throw "wrong terminal view $($ElapsedText.Text) $($RunStateText.Text)"}
+if ((Get-Control 'FailureDetailText').Text -notmatch '6 / 13 段') {throw 'terminal lost saved picture count'}
+$row.status='blocked'
+$row | Add-Member failure_id 'b7e598ce-4'
+$row | Add-Member message '等待重新登录 ChatGPT'
+$row | Add-Member recovery_hint '登录后继续'
+Apply-QueueSnapshot $reply
+$detail=(Get-Control 'FailureDetailText').Text
+if ($detail -notmatch '退出码 9' -or $detail -notmatch '6 / 13 段' -or $detail -notmatch 'b7e598ce-4') {throw "blocked row lost first cause $detail"}
+if ($RecoverySummaryText.Text -ne '登录后继续') {throw 'blocked recovery action lost'}
+$script:TestResult=@{status='passed'}
+''')
+
+    def test_subtitle_counter_and_retry_survive_picture_and_reconnect(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.run_ui(Path(raw), r'''
+$at=[DateTimeOffset]::UtcNow
+$picture=[pscustomobject]@{completed_units=8;total_units=15;unit='segments';phase='segments';processed_frames=2300}
+$subtitle=[pscustomobject]@{stage='polish';phase='running';unit='cues';completed_units=1320;total_units=2634}
+$retry=[pscustomobject]@{attempt=1;stage='polish';reason='rate_limit';timestamp_utc=$at.ToString('o');delay_seconds=30}
+$row=[pscustomobject]@{id='fixture';job_id='job';source='neutral.mp4';request_path=(Join-Path $ProjectRoot 'job/request.json');mode='translation_picture_final';provider='codex';status='running';stage='picture_workflow';progress=61;started_at=1;work_progress=[pscustomobject]@{picture_workflow=$picture;translation_flow=$subtitle};retry_waits=[pscustomobject]@{a=$retry};last_progress_utc=$at.ToString('o')}
+$reply=[pscustomobject]@{Queue=[pscustomobject]@{project_root=$ProjectRoot;items=@($row);paused=$false};Watched=$row;Events=@()}
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Text -notmatch '限流.*自动重试' -or $ProgressText.Text -ne '画面 8 / 15 段') {throw 'retry not shown alongside picture'}
+if ($StageText.Text -notmatch '第 9 段.*2300 帧') {throw 'lost current segment on reconnect'}
+if ((Get-Control 'ParallelSubtitleText').Text -notmatch '1320 / 2634 条' -or (Get-Control 'ParallelSubtitlePanel').Visibility -ne 'Visible') {throw 'missing subtitle counter'}
+$row.retry_waits=[pscustomobject]@{}
+$row.last_progress_utc=$at.AddMinutes(-4).ToString('o')
+$picture.phase='completed'
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Text -notmatch '上次进度' -or $ProgressText.Text -ne '1320 / 2634 条') {throw 'stale notice or count missing'}
+$row.last_progress_utc=$at.ToString('o')
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Visibility -ne 'Collapsed') {throw 'stale retry persisted'}
+$row.work_progress.picture_workflow=[pscustomobject]@{phase='failed'}
+$row.work_progress.translation_flow=[pscustomobject]@{phase='running';stage='context'}
+$row.stage='context'
+Apply-QueueSnapshot $reply
+if ((Get-Control 'RunNoticeText').Text -notmatch '画面.*字幕.*继续') {throw 'lost early picture failure'}
+foreach ($failure in @("Command '['jasna.exe', '--version']' timed out after 20 seconds", 'Jasna 版本检查超时')) {
+    Set-FailureSummary $failure
+    if ($RunStateText.Text -notmatch '画面' -or $RecoverySummaryText.Text -notmatch 'Jasna') {throw 'local timeout blamed on translation'}
+}
+Set-FailureSummary '磁盘空间不足'
+if ($RecoverySummaryText.Text -notmatch '腾出空间.*job') {throw 'no disk guidance'}
+Set-FailureSummary '请求超时，可能已计费'
+if ($RecoverySummaryText.Text -notmatch '再次计费') {throw 'ambiguous charge hidden'}
+$script:TestResult=@{status='passed'}
+''')
+
+    def test_partial_mkv_retries_through_local_repackage_only(self):
+        with tempfile.TemporaryDirectory() as raw:
+            self.run_ui(Path(raw), r'''
+$script:CurrentWorkflowMode='translation_picture_final'
+$m=Join-Path $ProjectRoot 'kept.mkv'
+[IO.File]::WriteAllText($m,'synthetic MKV identity')
+$script:CompletedEvent=[pscustomobject]@{technical_validation=[pscustomobject]@{status='passed';report_path=$m};outputs=[pscustomobject]@{technical_report=$m;final_mkv=$m;chinese_srt=$m};stages=[pscustomobject]@{mp4_delivery=[pscustomobject]@{status='failed';error='test'}}}
+Finalize-Result
+if ($RetryRunButton.Content -ne '只补 MP4' -or $RetryRunButton.Visibility -ne 'Visible') {throw 'retry not offered'}
+function Start-CheckedBatch { $script:CollectQueueRequests=$true;Start-ConfirmedRun }
+$RetryRunButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+if ($script:CollectedQueueItems.Count -ne 1) {throw "no retry submitted $($InputErrorText.Text)"}
+$request=[IO.File]::ReadAllText($script:CollectedQueueItems[0].request_path)|ConvertFrom-Json
+if ($request.workflow_mode -ne 'media_repackage' -or $request.source_media -ne $m -or $request.output_target -ne 'mp4' -or $request.PSObject.Properties['provider']) { throw 'retry uses wrong entrypoint' }
 $script:TestResult=@{status='passed'}
 ''')
 

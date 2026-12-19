@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from translation_flow.events import EventEmitter
+from translation_flow.events import EventEmitter, failure_code
 from translation_flow.cancellation import interrupts, TranslationCancelled
 from .picture import PictureRequest, PictureRunner
 
@@ -32,7 +32,7 @@ def main(argv=None):
         stopped = isinstance(exc, TranslationCancelled)
         if emitter:
             emitter.emit('job_cancelled' if stopped else 'job_failed', message=str(exc),
-                         error_code=type(exc).__name__, retryable=True,
+                         error_code=failure_code(exc, args.request), retryable=True,
                          recovery_hint='已完成去马段和报告保留；从同一任务继续。')
         else:
             print(json.dumps(dict(error=str(exc)), ensure_ascii=False), file=sys.stderr)

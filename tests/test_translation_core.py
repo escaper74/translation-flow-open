@@ -169,6 +169,38 @@ class TranslationPipelineTests(unittest.TestCase):
             self.assertIn("polish_batch_completed", [event["event"] for event in events])
             self.assertEqual("translation_completed", events[-1]["event"])
 
+    def test_four_codex_ranges_preserve_batches_barrier_and_two_lane_resume(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            provider = FakeProvider()
+            provider.provider_id = "codex"
+            source = _write_source(root, ["长" * 150] + [f"台词{i}" for i in range(16)])
+            events = []
+
+            def run(name, workers):
+                return run_translation(
+                    source, root / f"{name}.srt", root / f"{name}.json", root / "cache",
+                    "adult_direct", provider, "m1", events.append, batch_size=2,
+                    concurrency=workers,
+                )
+
+            report = run("four", 4)
+            self.assertEqual(4, len(report["lanes"]))
+            self.assertEqual(list(range(1, 10)), [
+                number for lane in report["lanes"]
+                for number in range(lane["first_batch"], lane["last_batch"] + 1)
+            ])
+            first_polish = next(i for i, e in enumerate(events) if e["event"] == "polish_batch_started")
+            self.assertEqual(9, sum(e["event"] == "translation_batch_completed"
+                                    for e in events[:first_polish]))
+            provider.calls.clear()
+            run("two", 2)
+            self.assertFalse(provider.calls)
+            self.assertEqual((root / "four.srt").read_bytes(), (root / "two.srt").read_bytes())
+            provider.provider_id = "deepseek"
+            with self.assertRaises(ValueError):
+                run("other", 4)
+
     def test_two_fixed_contiguous_lanes_then_polish_barrier(self) -> None:
         class FixedLaneProvider(FakeProvider):
             def __init__(self) -> None:
@@ -397,6 +429,66 @@ class TranslationPipelineTests(unittest.TestCase):
             }
             self.assertEqual({5, 6}, cached_ids)
             self.assertFalse((root / "out.srt").exists())
+
+    def test_parallel_context_reuses_out_of_order_completion_after_interruption(self):
+        second_saved = threading.Event()
+
+        class ContextProvider(FakeProvider):
+            def __init__(self, interrupt):
+                super().__init__("fake:context-resume")
+                self.interrupt = interrupt
+                self.requested = []
+                self.merge_inputs = []
+
+            def chat(self, messages, **options):
+                instruction = messages[0]["content"]
+                if instruction.startswith("为日语"):
+                    chunk = messages[-1]["content"].split("本段完整字幕：\n")[1]
+                    number = int(chunk.split(": ", 1)[0])
+                    self.requested.append(number)
+                    if self.interrupt and number == 1:
+                        if not second_saved.wait(3):
+                            raise FatalProviderError("second summary did not finish concurrently")
+                        raise FatalProviderError("interrupted first summary")
+                    return f"摘要{number}"
+                if instruction.startswith("合并分段"):
+                    self.merge_inputs.append(messages[-1]["content"])
+                return super().chat(messages, **options)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = _write_source(root, ["一", "二"])
+            cache = root / "cache"
+
+            def run(provider, progress):
+                return run_translation(
+                    source, root / "out.srt", None, cache, "normal", provider, "m1",
+                    progress_callback=progress, context_chars=1, retries=1,
+                    concurrency=2, polish=False,
+                )
+
+            interrupted = ContextProvider(interrupt=True)
+
+            def checkpoint(event):
+                if event["event"] == "context_chunk_completed":
+                    second_saved.set()
+
+            with self.assertRaisesRegex(FatalProviderError, "interrupted first summary"):
+                run(interrupted, checkpoint)
+            self.assertEqual([], interrupted.merge_inputs)
+            files = list(cache.rglob("chunk_*.txt"))
+            self.assertEqual(["chunk_0002.txt"], [p.name for p in files])
+            self.assertEqual("摘要2", files[0].read_text(encoding="utf-8"))
+            self.assertFalse(any(cache.rglob("global.txt")))
+
+            resumed = ContextProvider(interrupt=False)
+            progress = []
+            run(resumed, progress.append)
+            self.assertEqual([1], resumed.requested)
+            self.assertEqual(1, len(resumed.merge_inputs))
+            self.assertTrue(resumed.merge_inputs[0].endswith("分段语境 1:\n摘要1\n\n分段语境 2:\n摘要2"))
+            self.assertEqual([1, 2], [item["current"] for item in progress
+                                      if item["event"] == "context_chunk_completed"])
 
     def test_long_context_covers_every_cue_and_short_context_uses_one_call(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -251,6 +251,8 @@
                   <ListBoxItem Content="自然" Tag="normal"/>
                   <ListBoxItem Content="直白" Tag="adult_direct"/>
                 </ListBox>
+                <Button x:Name="PromptSettingsButton" Content="编辑提示词  ›" Style="{StaticResource Quiet}"
+                        Padding="4,2" FontSize="14" HorizontalAlignment="Left"/>
               </StackPanel>
               <StackPanel x:Name="WhisperModelPanel" Grid.Column="1">
                 <TextBlock Text="对白识别" Style="{StaticResource Muted}"/>
@@ -275,7 +277,10 @@
                 <Button x:Name="RefreshCodexStatusButton" Content="重新检测" Style="{StaticResource Quiet}"/>
               </StackPanel>
             </Grid>
-            <TextBlock x:Name="PreparationText" Style="{StaticResource Muted}" Margin="0,8,0,0" Visibility="Collapsed"/>
+            <DockPanel>
+              <Button x:Name="CancelAccessRetryButton" DockPanel.Dock="Right" Content="取消检查" Style="{StaticResource Quiet}" Visibility="Collapsed"/>
+              <TextBlock x:Name="PreparationText" Style="{StaticResource Muted}" Margin="0,8,0,0" Visibility="Collapsed"/>
+            </DockPanel>
             <Border BorderBrush="#E8EEF1" BorderThickness="0,1,0,0" Padding="0,18,0,0" Margin="0,8,0,0">
               <Grid>
                 <Grid.ColumnDefinitions>
@@ -287,6 +292,7 @@
                   <StackPanel>
                     <TextBlock Text="保存到" Style="{StaticResource Muted}"/>
                     <TextBlock x:Name="OutputFolderLabel" Text="成品文件夹" FontSize="16" Margin="0,6,0,0" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                    <TextBlock x:Name="StorageHintText" Style="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
                     <TextBox x:Name="OutputDirectoryBox" Visibility="Collapsed"/>
                   </StackPanel>
                 </DockPanel>
@@ -313,14 +319,14 @@
             <Button x:Name="StartButton" Content="开始处理" Style="{StaticResource Primary}" FontSize="18" MinHeight="50" IsEnabled="False" HorizontalAlignment="Right" MinWidth="210" Margin="0,24,0,0"/>
           </StackPanel>
           <StackPanel x:Name="RunPanel" Visibility="Collapsed">
-            <TextBlock x:Name="RunStateText" Text="正在准备" FontSize="30" FontWeight="SemiBold"/>
+            <TextBlock x:Name="RunStateText" Text="正在准备" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap"/>
             <TextBlock x:Name="RunSourceText" Foreground="#778599" FontSize="16" Margin="0,12,0,32" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
             <Grid Margin="0,0,0,14">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
-              <TextBlock x:Name="StageText" VerticalAlignment="Bottom" FontSize="16" Margin="0,0,24,5"/>
+              <TextBlock x:Name="StageText" VerticalAlignment="Bottom" FontSize="16" Margin="0,0,24,5" TextWrapping="Wrap"/>
               <StackPanel Grid.Column="1">
                 <TextBlock x:Name="ProgressCaption" Text="总进度" Style="{StaticResource Muted}" HorizontalAlignment="Right"/>
                 <TextBlock x:Name="ProgressText" Text="0%" Foreground="#00A5A2" FontSize="38"/>
@@ -337,6 +343,12 @@
                 </ControlTemplate>
               </ProgressBar.Template>
             </ProgressBar>
+            <StackPanel x:Name="ParallelSubtitlePanel" Visibility="Collapsed" Margin="0,16,0,0">
+              <TextBlock x:Name="ParallelSubtitleText" FontSize="16" Margin="0,0,0,8"/>
+              <ProgressBar x:Name="ParallelSubtitleBar" Height="6" Maximum="100"
+                           Foreground="#007C79" Background="#DDF2F1" BorderThickness="0"/>
+            </StackPanel>
+            <TextBlock x:Name="RunNoticeText" Visibility="Collapsed" Foreground="#94520B" FontSize="15" TextWrapping="Wrap" Margin="0,14,0,0"/>
             <UniformGrid Columns="3" Margin="0,24,0,0">
               <StackPanel x:Name="RecognizeStep" Orientation="Horizontal" HorizontalAlignment="Center">
                 <Border x:Name="RecognizeDot" Style="{StaticResource StepDot}">
@@ -371,7 +383,7 @@
                 <TextBlock x:Name="EtaText" Text="正在估算" FontSize="25" Margin="0,6,0,0"/>
               </StackPanel>
             </Grid>
-            <TextBlock x:Name="RecoverySummaryText" Foreground="#778599" Margin="0,0,0,18"/>
+            <TextBlock x:Name="RecoverySummaryText" TextWrapping="Wrap" Foreground="#778599" Margin="0,0,0,18"/>
             <Border x:Name="ResultFilesPanel" Visibility="Collapsed" Background="White" BorderBrush="#E3E9EF" BorderThickness="1" CornerRadius="12" Padding="18" Margin="0,0,0,18">
               <StackPanel>
                 <TextBlock x:Name="SubtitleResultText" Margin="0,0,0,8"/>
@@ -403,7 +415,7 @@
               <Button x:Name="TaskNewButton" Content="＋  新建任务" Style="{StaticResource ButtonOutline}" DockPanel.Dock="Right"/>
               <TextBlock Text="任务" Style="{StaticResource PageTitle}"/>
             </DockPanel>
-            <TextBlock x:Name="QueueStatusText" Foreground="#8090A1" FontSize="17" Margin="0,0,0,24" Text="还没有处理中的任务"/>
+            <TextBlock x:Name="QueueStatusText" TextWrapping="Wrap" Foreground="#8090A1" FontSize="17" Margin="0,0,0,24" Text="还没有处理中的任务"/>
             <TextBlock x:Name="QueueSubmissionText" Foreground="#9B7130" Visibility="Collapsed" Margin="0,0,0,12"/>
             <StackPanel x:Name="ActiveTasksHost"/>
             <DockPanel x:Name="WaitingSectionHeader" Margin="0,14,0,0">
@@ -413,6 +425,8 @@
             <StackPanel x:Name="WaitingTasksHost"/>
             <TextBlock x:Name="RecoverSectionHeader" Text="可继续的任务" Style="{StaticResource SectionTitle}" Margin="0,14,0,14"/>
             <StackPanel x:Name="RecoverTasksHost"/>
+            <TextBlock x:Name="BatchDoneHeader" Text="最近一批已完成" Style="{StaticResource SectionTitle}" Margin="0,14,0,14" Visibility="Collapsed"/>
+            <StackPanel x:Name="BatchDoneHost"/>
             <TextBlock x:Name="TaskEmptyText" Text="还没有任务，从首页选择一个视频开始。" Foreground="#81909F" FontSize="17" Margin="0,16,0,0" Visibility="Collapsed"/>
             <DockPanel Margin="0,22,0,0">
               <Button x:Name="StopQueueButton" Content="停止全部并保留进度" Style="{StaticResource Quiet}" DockPanel.Dock="Right"/>
@@ -447,6 +461,55 @@
           <ContentControl x:Name="LibraryPageHost" Visibility="Collapsed"/>
         </StackPanel>
       </ScrollViewer>
+      <Grid x:Name="PromptOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="#60142333">
+        <Border MaxWidth="720" MaxHeight="760" Margin="24" Background="White" CornerRadius="16" Padding="28,22">
+          <Grid>
+            <Grid.Resources>
+              <Style x:Key="PromptInput" TargetType="TextBox" BasedOn="{StaticResource InputStyle}">
+                <Setter Property="AcceptsReturn" Value="True"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+                <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+                <Setter Property="VerticalContentAlignment" Value="Top"/>
+                <Setter Property="FontSize" Value="15"/>
+                <Setter Property="Margin" Value="0,5,0,12"/>
+                <Setter Property="Height" Value="76"/>
+              </Style>
+            </Grid.Resources>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <StackPanel Margin="0,0,0,14">
+              <TextBlock x:Name="PromptTitle" FontSize="25" FontWeight="SemiBold" Text="翻译提示词"/>
+              <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" TextWrapping="Wrap"
+                         Text="修改只用于新任务。提示词会随任务保存并发给选定的翻译服务，请勿填写密钥。"/>
+            </StackPanel>
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel Margin="0,0,10,0">
+                <TextBlock Style="{StaticResource Muted}" Text="从预设复制"/>
+                <ComboBox x:Name="PromptPresetBox" DisplayMemberPath="Label" MinHeight="36" Margin="0,5,0,14"/>
+                <TextBlock Text="通用风格" FontWeight="SemiBold"/>
+                <TextBox x:Name="PromptStyleBox" Style="{StaticResource PromptInput}" Height="106"/>
+                <TextBlock Text="语境分析  ·  可选" FontWeight="SemiBold"/>
+                <TextBox x:Name="PromptContextBox" Style="{StaticResource PromptInput}" ToolTip="例如，先记录人物称谓与术语。"/>
+                <TextBlock Text="初译  ·  可选" FontWeight="SemiBold"/>
+                <TextBox x:Name="PromptTranslationBox" Style="{StaticResource PromptInput}"/>
+                <TextBlock Text="精修  ·  可选" FontWeight="SemiBold"/>
+                <TextBox x:Name="PromptPolishBox" Style="{StaticResource PromptInput}"/>
+                <TextBlock Style="{StaticResource Muted}" Text="另存为我的预设  ·  留空则只在当前窗口使用"/>
+                <TextBox x:Name="PromptNameBox" Margin="0,5,0,4" Style="{StaticResource InputStyle}"/>
+              </StackPanel>
+            </ScrollViewer>
+            <StackPanel Grid.Row="2" Margin="0,12,0,0">
+              <TextBlock x:Name="PromptErrorText" Foreground="#B04426" TextWrapping="Wrap"/>
+              <DockPanel LastChildFill="False">
+                <Button x:Name="PromptResetButton" Content="恢复官方预设" Style="{StaticResource Quiet}"/>
+                <Button x:Name="PromptApplyButton" Content="应用" DockPanel.Dock="Right" Style="{StaticResource Primary}" Padding="26,9"/>
+                <Button x:Name="PromptCancelButton" Content="取消" DockPanel.Dock="Right" Style="{StaticResource Quiet}" Margin="0,0,8,0"/>
+              </DockPanel>
+            </StackPanel>
+          </Grid>
+        </Border>
+      </Grid>
       <Grid x:Name="SettingsOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="#55142333">
         <Border HorizontalAlignment="Right" Width="610" Background="White" Padding="32">
           <Grid>
@@ -480,6 +543,8 @@
                     <ListBoxItem Content="OpenAI" Tag="openai"/>
                     <ListBoxItem Content="Anthropic" Tag="anthropic"/>
                     <ListBoxItem Content="Gemini" Tag="gemini"/>
+                    <ListBoxItem Content="智谱 GLM" Tag="zhipu"/>
+                    <ListBoxItem Content="硅基流动" Tag="siliconflow"/>
                   </ListBox>
                 </Grid>
                 <Grid x:Name="ApiKeyPanel" Visibility="Collapsed" Margin="0,10,0,0">
@@ -522,6 +587,9 @@
                         <TextBlock Text="Jasna 程序（留空使用工具目录下的 jasna/jasna.exe）" Style="{StaticResource Muted}"/>
                         <TextBox x:Name="JasnaPathBox" Style="{StaticResource InputStyle}" Margin="0,5,0,8"/>
                         <TextBlock Text="SRT 翻译不需要视频工具。" Style="{StaticResource Muted}"/>
+                        <Button x:Name="DiagnosticsButton" Content="检测本机并复制脱敏摘要" Style="{StaticResource Quiet}"
+                                HorizontalAlignment="Left" ToolTip="按当前任务检查本机工具和保存位置，不发送字幕或调用服务。"/>
+                        <TextBlock x:Name="DiagnosticsText" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                       </StackPanel>
                     </Expander>
                     <TextBlock x:Name="TaskModeHintText" Style="{StaticResource Muted}" Margin="0,12,0,0"/>

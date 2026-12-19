@@ -10,8 +10,9 @@ from typing import Any
 
 from translation_flow.asr import _normalized
 from translation_flow.srt import parse_srt, subtitle_digest, write_srt
-from .pipeline import _emit, _extract_json_object, _write_text_atomic
-from .provider import FatalProviderError, RetryableProviderError
+from .pipeline import (ProviderAttemptsExhausted, _check_cancelled, _emit,
+                       _extract_json_object, _write_text_atomic, retry_request)
+from .provider import RetryableProviderError
 
 
 KIND = "asr_repetition_check"
@@ -41,12 +42,6 @@ SYSTEM = (
 
 def _save(path: Path, value: dict[str, Any]) -> None:
     _write_text_atomic(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-
-
-def _cancel(provider: Any) -> None:
-    check = getattr(provider, "check_cancelled", None)
-    if callable(check):
-        check()
 
 
 def _decision(value: dict[str, Any], ids: set[int]) -> dict[str, Any]:
@@ -94,7 +89,7 @@ def prepare_text_checked_source(source: Path, asr_report: dict[str, Any], work_d
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
     root = work_dir / digest
     output, report_path = root / "reviewed.ja.srt", root / "text-check.json"
-    _cancel(provider)
+    _check_cancelled(provider)
     if output.is_file() and report_path.is_file():
         report = json.loads(report_path.read_text(encoding="utf-8"))
         if report.get("identity") != identity:
@@ -114,7 +109,7 @@ def prepare_text_checked_source(source: Path, asr_report: dict[str, Any], work_d
     ]
     removed, uncertain, notes = [], [], []
     for start in range(0, len(candidates), BATCH_SIZE):
-        _cancel(provider)
+        _check_cancelled(provider)
         batch = candidates[start:start + BATCH_SIZE]
         ids = {item["id"] for item in batch}
         cache = root / f"batch-{start // BATCH_SIZE + 1:04d}.json"
@@ -126,22 +121,22 @@ def prepare_text_checked_source(source: Path, asr_report: dict[str, Any], work_d
             # Codex normally constrains JSON to translated subtitle items.
             # This pass returns decisions; API providers keep their JSON-object mode.
             options = {"response_schema": DECISION_SCHEMA} if provider.provider_id == "codex" else {}
-            for attempt in range(2):
+            def review():
+                response = provider.chat(messages, model=model, temperature=0, json_output=True, **options)
                 try:
-                    _cancel(provider)
-                    response = provider.chat(messages, model=model, temperature=0, json_output=True, **options)
-                    decision = _decision(_extract_json_object(response), ids)
-                    break
-                except FatalProviderError:
-                    raise
-                except (ValueError, RetryableProviderError):
-                    if attempt == 1:
-                        _cancel(provider)
-                        note = "本批 AI 文本检查未得到可用结果，已保留原字幕继续。"
-                        decision = {"remove_ids": [], "uncertain_ids": sorted(ids), "note": note}
-                        _emit(progress_callback, "warning", stage="source_review",
-                              code="TEXT_CHECK_INCONCLUSIVE", message=note,
-                              batch=start // BATCH_SIZE + 1)
+                    return _decision(_extract_json_object(response), ids)
+                except ValueError as exc:
+                    raise RetryableProviderError("文本检查格式无效") from exc
+
+            try:
+                decision = retry_request(provider, review, retries=2, stage="source_review",
+                                         progress_callback=progress_callback)
+            except ProviderAttemptsExhausted:
+                _check_cancelled(provider)
+                note = "本批 AI 文本检查未得到可用结果，已保留原字幕继续。"
+                decision = {"remove_ids": [], "uncertain_ids": sorted(ids), "note": note}
+                _emit(progress_callback, "warning", stage="source_review",
+                      code="TEXT_CHECK_INCONCLUSIVE", message=note, batch=start // BATCH_SIZE + 1)
             _save(cache, decision)
         removed.extend(decision["remove_ids"])
         uncertain.extend(decision["uncertain_ids"])
@@ -150,7 +145,7 @@ def prepare_text_checked_source(source: Path, asr_report: dict[str, Any], work_d
         _emit(progress_callback, "batch_completed", stage="source_review",
               batch=start // BATCH_SIZE + 1, cue_ids=sorted(ids))
 
-    _cancel(provider)
+    _check_cancelled(provider)
     removed_set = set(removed)
     kept = [cue for cue in original if cue.index not in removed_set]
     report = {

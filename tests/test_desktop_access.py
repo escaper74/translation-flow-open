@@ -44,6 +44,23 @@ class DesktopAccessTests(unittest.TestCase):
             with patch.dict(os.environ, {'LOCALAPPDATA': temp}), patch('translation_flow.codex_runtime.shutil.which', return_value=None):
                 self.assertEqual(str(new), resolve_codex_executable())
 
+    @unittest.skipUnless(os.name == "nt", "Windows package installation")
+    def test_registered_package_is_discovered_without_terminal_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "安装目录"
+            cli = package / "app/resources/codex.exe"
+            cli.parent.mkdir(parents=True)
+            cli.touch()
+            with patch.dict(os.environ, {"LOCALAPPDATA": temp}), patch(
+                "translation_flow.codex_runtime.shutil.which", return_value=None
+            ), patch("translation_flow.codex_runtime.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, str(package) + "\n", "")
+                self.assertEqual(str(cli), resolve_codex_executable())
+                cli.unlink()
+                self.assertIsNone(resolve_codex_executable())
+                run.side_effect = subprocess.TimeoutExpired("powershell", 10)
+                self.assertIsNone(resolve_codex_executable())
+
     def test_missing_cli_is_not_a_login_or_network_diagnosis(self):
         from translation_flow.translation.codex_provider import codex_status
         runner = Mock()
@@ -89,6 +106,37 @@ class DesktopAccessTests(unittest.TestCase):
             provider.assert_not_called()
             self.assertEqual(b"existing file", output.read_bytes())
 
+    def test_shareable_diagnostic_is_scoped_and_never_authenticates(self):
+        with tempfile.TemporaryDirectory(prefix="我的目录 空格-") as temp, \
+             patch.object(access, "codex_status") as status, patch.object(access, "create_api_provider") as factory, \
+             patch.object(access.subprocess, "run") as run, patch.dict(os.environ, SUBTITLE_API_KEY="private-fixture"):
+            root = Path(temp)
+            bad_output = root / "私有字幕内容"
+            bad_output.write_text("private-cue", encoding="utf-8")
+            result = access.support_summary(mode="full", provider="qwen", tools=root, output_dir=bad_output)
+            self.assertIn("辅助识别", result["message"])
+            self.assertIn("TensorRT", result["message"])
+            self.assertIn("无法写入", result["message"])
+            for private in (temp, "私有字幕内容", "private-cue", "private-fixture"):
+                self.assertNotIn(private, result["message"])
+            srt = access.support_summary(mode="srt", provider="qwen", tools=root, output_dir=root)
+            self.assertIn("可写", srt["message"])
+            self.assertNotIn("TensorRT", srt["message"])
+            run.assert_not_called()
+            status.assert_not_called()
+            factory.assert_not_called()
+
+    def test_diagnostics_rechecks_executables_without_copying_process_output(self):
+        report = {"checks": [{"name": "ffmpeg", "present": True, "path": "private path"}], "warnings": []}
+        with patch.object(access, "inspect_environment", return_value=report), \
+             patch.object(access.subprocess, "run", side_effect=[OSError("private log"), Mock(returncode=0)]):
+            first = access.support_summary(mode="repackage", provider="codex")
+            self.assertIn("启动失败", first["message"])
+            self.assertNotIn("private", first["message"])
+            second = access.support_summary(mode="repackage", provider="codex")
+            self.assertIn("可启动", second["message"])
+            self.assertFalse(second["service_tested"])
+
     def test_missing_tools_prevent_any_service_request(self):
         with patch.object(access, 'inspect_environment', return_value={'checks': [{'name': 'whisper', 'present': False}]}), patch.object(access, 'create_api_provider') as factory, patch.object(access, 'CodexProvider') as codex:
             result = access.check_readiness(mode='video', provider='codex', probe=True)
@@ -117,6 +165,24 @@ class DesktopAccessTests(unittest.TestCase):
         self.assertTrue(result['service_tested'])
         self.assertEqual('system', factory.return_value.chat.call_args.args[0][0]['role'])
         self.assertEqual('Connection test only. Reply with OK.', factory.return_value.chat.call_args.args[0][0]['content'])
+
+    def test_temporary_preflight_limit_recovers_but_ambiguous_charge_stops(self):
+        from translation_flow.translation.provider import FatalProviderError, RetryableProviderError
+        api = Mock(spec=["check_connection", "wait_retry"])
+        api.check_connection.side_effect = [RetryableProviderError("HTTP 429"), None,
+                                            FatalProviderError("请求超时，可能已计费")]
+        progress = []
+        with patch.object(access, 'inspect_environment', return_value={'checks': []}), patch.object(
+                access, 'create_api_provider', return_value=api):
+            args = dict(mode="srt", provider="qwen", api_key="fake", probe=True,
+                        progress_callback=progress.append)
+            self.assertEqual("ready", access.check_readiness(**args)["status"])
+            self.assertEqual(["waiting", "resuming"], [item["state"] for item in progress])
+            self.assertEqual("rate_limit", progress[0]["reason"])
+            blocked = access.check_readiness(**args)
+            self.assertEqual("blocked", blocked["status"])
+            self.assertIn("可能已计费", blocked["message"])
+            self.assertEqual(3, api.check_connection.call_count)
 
     def test_bad_key_stops_before_task_and_is_not_echoed(self):
         factory = Mock()

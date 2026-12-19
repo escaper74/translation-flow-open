@@ -113,7 +113,7 @@ def _inspect_nvidia_gpu(*, enforce_idle: bool) -> dict[str, Any]:
                 "memory_free_mib": int(parts[4]),
                 "utilization_gpu_percent": int(parts[5]),
                 "utilization_memory_percent": int(parts[6]),
-                "temperature_c": int(parts[7]),
+                "temperature_c": float(parts[7]),
             }
         )
         if index + 1 < sample_count:

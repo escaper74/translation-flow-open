@@ -37,6 +37,7 @@ foreach ($node in $ast.FindAll({param($n) $n -is [Management.Automation.Language
 . (Join-Path $repo 'src/desktop/TranslationFlowProvider.ps1')
 . (Join-Path $repo 'src/desktop/TranslationFlowTaskCenter.ps1')
 . (Join-Path $repo 'src/desktop/TranslationFlowQueueUi.ps1')
+. (Join-Path $repo 'src/desktop/TranslationFlowPrompts.ps1')
 $OutputDirectoryBox = @{Text=$target}
 $InputVideoBox = @{Text=$source}
 $TaskModeBox = @{SelectedItem=@{Tag='translation'}}

@@ -255,6 +255,105 @@ class FinalMuxWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(FinalMuxError, "subtitle_default"):
             FinalMuxWorkflow._validate_output(processed, source, output)
 
+    def _mux_runner(self, config, ffprobe, outcomes):
+        def runner(args, **kwargs):
+            if args[0] == str(ffprobe):
+                target = Path(args[-1])
+                if target == config.processed_video:
+                    data = _probe()
+                elif target == config.source_media:
+                    data = _probe(duration="100", audio_codecs=("aac",))
+                else:
+                    data = _probe(audio_codecs=("aac",), subtitle=True)
+                return _completed(args, stdout=json.dumps(data))
+            if "-c:s" in args:
+                outcome = outcomes.pop(0)
+                Path(args[-1]).write_bytes(b"full" if not outcome else b"partial")
+                return _completed(args, stdout=outcome, returncode=int(bool(outcome)))
+            return _completed(args)
+        return runner
+
+    def test_local_mux_crash_retries_once_but_not_for_space_or_cancel(self):
+        from full_workflow.runner import run_final_mux
+        from translation_flow.events import EventEmitter
+        from translation_flow.cancellation import TranslationCancelled
+        from unittest.mock import patch
+        import errno
+        import io
+        for case in ("once", "twice", "disk", "stop"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config, ffmpeg, ffprobe = self._files(root)
+                outcomes = ["No space left on device" if case == "disk" else "crash",
+                            "again" if case == "twice" else ""]
+                mux = FinalMuxWorkflow(ffmpeg, ffprobe, process_runner=self._mux_runner(config, ffprobe, outcomes))
+                events = EventEmitter("job", root / "events.jsonl", io.StringIO())
+                def run():
+                    return run_final_mux(mux, config, events, lambda: case == "stop" and len(outcomes) == 1)
+                with patch("time.sleep"):
+                    if case == "once":
+                        report = run()
+                        self.assertEqual(b"full", config.output.read_bytes())
+                        self.assertEqual("technical_checks_passed", report["status"])
+                        trace = [json.loads(line) for line in events.events_path.read_text(encoding="utf-8").splitlines()]
+                        self.assertEqual(["waiting", "finished"], [e["state"] for e in trace])
+                        self.assertEqual("final_mux", trace[0]["stage"])
+                    elif case == "twice":
+                        with self.assertRaisesRegex(FinalMuxError, "最终封装.*1 次"):
+                            run()
+                    elif case == "disk":
+                        with self.assertRaises(OSError) as caught:
+                            run()
+                        self.assertEqual(errno.ENOSPC, caught.exception.errno)
+                    else:
+                        with self.assertRaises(TranslationCancelled):
+                            run()
+                if case != "once":
+                    self.assertFalse(config.output.exists())
+                self.assertEqual(int(case in ("disk", "stop")), len(outcomes))
+
+    def test_interrupted_mux_manifest_allows_only_the_matching_job_to_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, ffmpeg, ffprobe = self._files(Path(tmp))
+            mux = FinalMuxWorkflow(ffmpeg, ffprobe, process_runner=self._mux_runner(config, ffprobe, [""]))
+            planned = mux.plan(config)
+            config.work_dir.mkdir()
+            config.shifted_srt.write_bytes(b"interrupted")
+            config.manifest_path.write_text(json.dumps({**planned, "output": "different"}))
+            with self.assertRaises(FileExistsError):
+                mux.run(config)
+            config.manifest_path.write_text(json.dumps(planned))
+            report = mux.run(config)
+            self.assertEqual("technical_checks_passed", report["status"])
+            self.assertEqual(b"full", config.output.read_bytes())
+
+    def test_recover_verified_output_without_report_never_replaces_different_media(self):
+        for change in ("none", "video", "subtitle", "origin"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                from dataclasses import replace
+                root = Path(tmp)
+                config, ffmpeg, ffprobe = self._files(root)
+                mux = FinalMuxWorkflow(ffmpeg, ffprobe, process_runner=self._mux_runner(config, ffprobe, [""]))
+                mux.run(config)
+                config.report_path.rename(root / "unpublished.json")
+                if change == "video":
+                    config.output.write_bytes(b"different")
+                if change == "subtitle":
+                    config.chinese_srt.write_bytes(b"changed")
+                if change == "origin":
+                    config = replace(config, source_start_seconds="12")
+                before = config.output.stat()
+                if change != "none":
+                    with self.assertRaises(FileExistsError):
+                        mux.run(config)
+                    self.assertFalse(config.report_path.exists())
+                else:
+                    report = mux.run(config)
+                    self.assertTrue(config.report_path.is_file())
+                    self.assertTrue(report["recovered_report"])
+                    self.assertEqual("pending", report["human_acceptance"])
+                self.assertEqual(before.st_mtime_ns, config.output.stat().st_mtime_ns)
+
     def test_failed_validation_never_publishes_formal_output(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

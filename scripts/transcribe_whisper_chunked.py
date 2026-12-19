@@ -6,6 +6,7 @@ Transcribe a long video in short Whisper chunks, then merge SRT timecodes.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -13,9 +14,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import wave
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 
 @dataclass
@@ -23,6 +28,14 @@ class Block:
     start: float
     end: float
     lines: list[str]
+
+
+class WhisperMemoryError(RuntimeError):
+    pass
+
+
+class WhisperFallbackExhausted(WhisperMemoryError):
+    """The normal retry budget was already spent with all other workers gone."""
 
 
 def run_command(args: list[str]) -> None:
@@ -33,6 +46,9 @@ def run_command(args: list[str]) -> None:
             print(completed.stdout, file=sys.stderr)
         if completed.stderr:
             print(completed.stderr, file=sys.stderr)
+        errors = completed.stderr.lower()
+        if any(marker in errors for marker in ("out of memory", "cudamalloc failed", "failed to allocate")):
+            raise WhisperMemoryError("Whisper A allocation failed")
         raise RuntimeError(f"command failed with exit code {completed.returncode}: {args[0]}")
 
 
@@ -132,6 +148,157 @@ def write_progress(path: Path | None, completed: int, total: int, phase: str) ->
     os.replace(temporary, path)
 
 
+def chunk_stem(index: int, seconds: int) -> str:
+    return f"chunk_{index + 1:04d}_{index * seconds:06d}s"
+
+
+def chunk_complete(base: Path) -> bool:
+    return not base.with_suffix(".incomplete").exists() and all(
+        path.is_file() and path.stat().st_size > 0
+        for path in (base.with_suffix(".srt"), base.with_suffix(".txt"))
+    )
+
+
+def prepare_chunk_audio(args, duration: float, count: int) -> set[int]:
+    """Decode the first audio stream once. Only this invocation may reuse these WAVs."""
+    if not args.first_audio or count < 2:
+        return set()
+    missing = {
+        i for i in range(count)
+        if not chunk_complete(args.work_dir / chunk_stem(i, args.chunk_seconds))
+    }
+    if len(missing) < 2:
+        return set()
+
+    write_progress(args.progress_file, 0, count, "extracting")
+    # Keep the original timeline correction before resampling. One-second PCM
+    # packets let the segment muxer cut exactly at integral chunk boundaries.
+    with tempfile.TemporaryDirectory(dir=args.work_dir) as scratch:
+        directory = Path(scratch)
+        try:
+            run_command([
+                str(args.ffmpeg), "-nostdin", "-v", "error", "-n",
+                "-i", str(args.input_video), "-map", "0:a:0", "-vn",
+                "-af", "aresample=async=1:first_pts=0,"
+                "aformat=sample_fmts=s16:sample_rates=16000:channel_layouts=mono,"
+                f"atrim=duration={duration:.3f},asetnsamples=n=16000:p=0",
+                "-c:a", "pcm_s16le", "-f", "segment",
+                "-segment_time", str(args.chunk_seconds), "-reset_timestamps", "1",
+                str(directory / "%04d.wav"),
+            ])
+            for i in range(count):
+                with wave.open(str(directory / f"{i:04d}.wav"), "rb") as wav:
+                    frames = wav.getnframes()
+                    limit = args.chunk_seconds * 16000
+                    if frames != limit and not (i == count - 1 and 0 < frames <= limit):
+                        return set()
+        except (RuntimeError, FileNotFoundError, wave.Error, EOFError):
+            # Older FFmpeg, unusual timestamps, or audio ending before video:
+            # use the proven individual trims and report any errors there.
+            return set()
+        for i in missing:
+            target = args.work_dir / (chunk_stem(i, args.chunk_seconds) + ".wav")
+            (directory / f"{i:04d}.wav").replace(target)
+    return missing
+
+
+def windows_memory_gib() -> tuple[float, float]:
+    """Available resident memory and Windows commit headroom."""
+    if os.name != "nt":
+        return 0, 0
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [
+            ("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+            ("total_phys", ctypes.c_uint64), ("free_phys", ctypes.c_uint64),
+            ("total_commit", ctypes.c_uint64), ("free_commit", ctypes.c_uint64),
+            ("total_virtual", ctypes.c_uint64), ("free_virtual", ctypes.c_uint64),
+            ("extended_virtual", ctypes.c_uint64),
+        ]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return 0, 0
+    return status.free_phys / (1024 ** 3), status.free_commit / (1024 ** 3)
+
+
+def system_worker_limit() -> int:
+    physical, commit = windows_memory_gib()
+    if physical >= 6 and commit >= 14:
+        return 3
+    if physical >= 5 and commit >= 10:
+        return 2
+    return 1
+
+
+def worker_count(model: Path, ready: int) -> int:
+    """Only enable measured parallelism for independent turbo chunks on one GPU."""
+    cap = os.environ.get("TRANSLATION_FLOW_ASR_A_WORKERS", "3")
+    if (ready < 2 or model.name.lower() != "ggml-large-v3-turbo.bin"
+            or cap not in ("2", "3") or (os.cpu_count() or 1) < 12):
+        return 1
+    try:
+        data = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.free", "--format=csv,noheader,nounits"],
+            text=True, errors="replace", timeout=4, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        name, free = data.strip().split(",")
+        if not re.search(r"GeForce RTX [345]0\d\d", name):
+            return 1
+        # Measured turbo peak ~2.3 GiB/child. Leave room for desktop apps,
+        # driver allocations and changes since this single snapshot.
+        limit = 3 if int(free) >= 11264 else 2 if int(free) >= 8192 else 1
+        return min(int(cap), ready, limit, system_worker_limit())
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return 1
+
+
+def run_chunks(count: int, workers: int, run: Callable[[int], dict],
+               progress_file: Path | None) -> tuple[list[dict], bool]:
+    """One progress writer. Stop submitting after a failure and reap active workers."""
+    records = {}
+    retry_serial = False
+
+    def record(index: int, result: dict) -> None:
+        records[index] = result
+        write_progress(progress_file, len(records), count,
+                       "assembling" if len(records) == count else "recognizing")
+
+    if workers > 1:
+        write_progress(progress_file, 0, count, "recognizing")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = {}
+            next_index = 0
+            while pending or (not retry_serial and next_index < count):
+                while not retry_serial and next_index < count and len(pending) < workers:
+                    pending[pool.submit(run, next_index)] = next_index
+                    next_index += 1
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index = pending.pop(future)
+                    try:
+                        result = future.result()
+                    except WhisperMemoryError:
+                        retry_serial = True
+                    else:
+                        record(index, result)
+
+    # Serial by default on small cards. On memory pressure retry only the
+    # failed/unstarted chunks once, after every concurrent process has exited.
+    for index in range(count):
+        if index not in records:
+            try:
+                record(index, run(index))
+            except WhisperMemoryError as exc:
+                if retry_serial:
+                    raise WhisperFallbackExhausted(str(exc)) from exc
+                raise
+    return [records[i] for i in range(count)], retry_serial
+
+
 def main() -> int:
     run_started = time.perf_counter()
     parser = argparse.ArgumentParser(description="Chunked whisper.cpp transcription.")
@@ -165,73 +332,70 @@ def main() -> int:
     ascii_model = args.work_dir / args.model.name
     hardlink_or_copy(args.model, ascii_model)
 
-    merged_blocks: list[Block] = []
-    txt_parts: list[str] = []
-    chunks_report: list[dict] = []
+    extract_started = time.perf_counter()
+    prepared = prepare_chunk_audio(args, total_duration, chunk_count)
+    prepare_seconds = time.perf_counter() - extract_started
 
-    for chunk_index in range(chunk_count):
+    workers = worker_count(args.model, len(prepared))
+
+    def process_chunk(chunk_index: int) -> dict:
         chunk_started = time.perf_counter()
         extract_seconds = 0.0
         transcribe_seconds = 0.0
         start = chunk_index * args.chunk_seconds
         length = min(args.chunk_seconds, total_duration - start)
-        if length <= 0:
-            continue
-        chunk_stem = f"chunk_{chunk_index + 1:04d}_{int(start):06d}s"
-        wav_path = args.work_dir / f"{chunk_stem}.wav"
-        out_base = args.work_dir / chunk_stem
-        srt_path = args.work_dir / f"{chunk_stem}.srt"
-        txt_path = args.work_dir / f"{chunk_stem}.txt"
-        incomplete_path = args.work_dir / f"{chunk_stem}.incomplete"
-        chunk_complete = (
-            not incomplete_path.exists()
-            and srt_path.exists()
-            and srt_path.stat().st_size > 0
-            and txt_path.exists()
-            and txt_path.stat().st_size > 0
-        )
-        if chunk_complete:
-            print(f"[resume] using completed {chunk_stem}", flush=True)
+        stem = chunk_stem(chunk_index, args.chunk_seconds)
+        wav_path = args.work_dir / f"{stem}.wav"
+        out_base = args.work_dir / stem
+        srt_path = args.work_dir / f"{stem}.srt"
+        txt_path = args.work_dir / f"{stem}.txt"
+        incomplete_path = args.work_dir / f"{stem}.incomplete"
+        complete = chunk_complete(out_base)
+        if complete:
+            print(f"[resume] using completed {stem}", flush=True)
         else:
             # A stop may leave nonempty SRT/TXT files. Only a successful Whisper
             # return clears this marker, so resume never accepts a partial pair.
             incomplete_path.write_text("transcription in progress\n", encoding="utf-8")
-            for old_path in (wav_path, srt_path, txt_path):
+            for old_path in (srt_path, txt_path):
                 if old_path.exists():
                     old_path.unlink()
 
-            extract_started = time.perf_counter()
-            write_progress(args.progress_file, chunk_index, chunk_count, "extracting")
-            run_command(
-                [
-                    str(args.ffmpeg),
-                    "-y",
-                    # Decode before trimming: ASF/WMV input seeks can land
-                    # several seconds late. WAV drops that starting timestamp,
-                    # which would make the nominal chunk offset incorrect.
-                    "-i",
-                    str(args.input_video),
-                    "-ss",
-                    f"{start:.3f}",
-                    "-t",
-                    f"{length:.3f}",
-                    *(["-map", "0:a:0"] if args.first_audio else []),
-                    "-vn",
-                    # Keep a delayed audio track on the container timeline.
-                    "-af",
-                    "aresample=async=1:first_pts=0",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(wav_path),
-                ]
-            )
-            extract_seconds = time.perf_counter() - extract_started
+            if chunk_index not in prepared:
+                wav_path.unlink(missing_ok=True)
+                extract_started = time.perf_counter()
+                write_progress(args.progress_file, chunk_index, chunk_count, "extracting")
+                run_command(
+                    [
+                        str(args.ffmpeg),
+                        "-y",
+                        # Decode before trimming: ASF/WMV input seeks can land
+                        # several seconds late. WAV drops that starting timestamp,
+                        # which would make the nominal chunk offset incorrect.
+                        "-i",
+                        str(args.input_video),
+                        "-ss",
+                        f"{start:.3f}",
+                        "-t",
+                        f"{length:.3f}",
+                        *(["-map", "0:a:0"] if args.first_audio else []),
+                        "-vn",
+                        # Keep a delayed audio track on the container timeline.
+                        "-af",
+                        "aresample=async=1:first_pts=0",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(wav_path),
+                    ]
+                )
+                extract_seconds = time.perf_counter() - extract_started
             transcribe_started = time.perf_counter()
-            write_progress(args.progress_file, chunk_index, chunk_count, "recognizing")
+            if workers == 1:
+                write_progress(args.progress_file, chunk_index, chunk_count, "recognizing")
             run_command(
                 [
                     str(args.whisper),
@@ -246,7 +410,7 @@ def main() -> int:
                     "-of",
                     str(out_base),
                     "-t",
-                    str(args.threads),
+                    str(min(4, args.threads) if workers > 1 else args.threads),
                     "-bo",
                     "5",
                     "-bs",
@@ -260,28 +424,35 @@ def main() -> int:
             )
 
             transcribe_seconds = time.perf_counter() - transcribe_started
+            if workers > 1 and (not srt_path.is_file() or not txt_path.is_file()):
+                raise RuntimeError(f"Whisper A did not produce both files for {stem}")
             incomplete_path.unlink()
 
-        blocks = parse_srt(srt_path, start)
+        return {
+            "chunk": chunk_index + 1,
+            "start": start,
+            "duration": length,
+            "srt": str(srt_path),
+            "reused": complete,
+            "audio_extract_seconds": extract_seconds,
+            "transcribe_seconds": transcribe_seconds,
+            "current_attempt_wall_seconds": time.perf_counter() - chunk_started,
+        }
+
+    recognition_started = time.perf_counter()
+    chunks_report, retry_serial = run_chunks(chunk_count, workers, process_chunk, args.progress_file)
+    chunk_wall_seconds = time.perf_counter() - recognition_started
+    merged_blocks: list[Block] = []
+    txt_parts: list[str] = []
+    for chunk in chunks_report:
+        srt_path = Path(chunk["srt"])
+        blocks = parse_srt(srt_path, chunk["start"])
+        chunk["blocks"] = len(blocks)
         merged_blocks.extend(blocks)
+        txt_path = srt_path.with_suffix(".txt")
         if txt_path.exists():
-            txt_parts.append(f"\n\n===== {chunk_stem} start={start:.3f}s =====\n")
+            txt_parts.append(f"\n\n===== {srt_path.stem} start={chunk['start']:.3f}s =====\n")
             txt_parts.append(txt_path.read_text(encoding="utf-8-sig", errors="replace"))
-        chunks_report.append(
-            {
-                "chunk": chunk_index + 1,
-                "start": start,
-                "duration": length,
-                "blocks": len(blocks),
-                "srt": str(srt_path),
-                "reused": chunk_complete,
-                "audio_extract_seconds": extract_seconds,
-                "transcribe_seconds": transcribe_seconds,
-                "current_attempt_wall_seconds": time.perf_counter() - chunk_started,
-            }
-        )
-        write_progress(args.progress_file, chunk_index + 1, chunk_count,
-                       "assembling" if chunk_index + 1 == chunk_count else "recognizing")
 
     merged_blocks.sort(key=lambda block: (block.start, block.end))
     write_srt(args.raw_output_srt, merged_blocks)
@@ -300,7 +471,12 @@ def main() -> int:
         "model": str(args.model.resolve()),
         "whisper": str(args.whisper.resolve()),
         "current_attempt_wall_seconds": time.perf_counter() - run_started,
-        "audio_extract_seconds": sum(chunk["audio_extract_seconds"] for chunk in chunks_report),
+        "workers": workers,
+        "memory_retry_serial": retry_serial,
+        "chunk_wall_seconds": chunk_wall_seconds,
+        "single_pass_chunks": len(prepared),
+        "audio_prepare_seconds": prepare_seconds,
+        "audio_extract_seconds": prepare_seconds + sum(chunk["audio_extract_seconds"] for chunk in chunks_report),
         "transcribe_seconds": sum(chunk["transcribe_seconds"] for chunk in chunks_report),
         "reused_chunks": sum(chunk["reused"] for chunk in chunks_report),
     }
@@ -314,6 +490,9 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except WhisperFallbackExhausted as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(errno.ENOMEM)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

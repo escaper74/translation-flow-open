@@ -136,7 +136,12 @@ function New-DesignTaskCard($Item,[string]$Kind,$History=$null) {
     $status=[string](Get-JsonProperty $Item 'status' '')
     if ($null -ne $Item -and (Test-QueueItemPaused $Item)) { $status='paused' }
     $stage=[string](Get-JsonProperty $Item 'stage' '')
-    $card.FindName('Status').Text=$(if($active){if($status -eq 'stopping'){'正在保存进度，完成后停止'}elseif($stage){Get-StageLabel $stage}else{'正在准备'}}elseif($waiting){'等待中'}elseif($History){$History.StatusLabel}else{switch($status){'paused' {'已暂停 · 进度已保留'} 'stopped' {'已停止 · 进度已保留'} default {'尚未完成 · 可以继续'}}})
+    $card.FindName('Status').Text=$(if($active){if($status -eq 'stopping'){'正在保存进度，完成后停止'}elseif($stage){Get-StageLabel $stage}else{'正在准备'}}elseif($waiting){'等待中'}elseif($History){$History.StatusLabel}else{switch($status){'paused' {'已暂停 · 进度已保留'} 'stopped' {'已停止 · 进度已保留'} 'blocked' {$Item.message} 'completed' {if(Get-JsonProperty $Item 'warning_count' 0){'已完成 · 有提示待查看'}else{'已完成'}} 'failed' {'处理失败 · 查看原因后重试'} default {'尚未完成 · 可以继续'}}})
+    if ($status -in @('blocked','failed','interrupted')) {
+        $card.FindName('Status').Foreground=Convert-ToBrush '#9B5910'
+        $card.FindName('Status').TextWrapping='Wrap'
+        $card.FindName('Status').ToolTip=Get-UiQueueFailureDetail $Item
+    }
     $card.FindName('ProgressRow').Visibility=$(if($active){'Visible'}else{'Collapsed'})
     if($active) {
         $unknown=$stage -in @('asr_a','whisper_a','asr_c','whisper_c')
@@ -154,7 +159,10 @@ function New-DesignTaskCard($Item,[string]$Kind,$History=$null) {
                 $card.FindName('Status').Text=$view.Status + $(if ($view.Secondary) { ' · ' + $view.Secondary } else { '' })
             }
         }
-        $started=Get-JsonProperty $Item 'started_at' $null
+        if (Get-JsonProperty $Item 'first_failure' '') {
+            $card.FindName('Status').ToolTip=Get-UiQueueFailureDetail $Item
+        }
+        $started=Get-JsonProperty $Item 'first_started_at' (Get-JsonProperty $Item 'started_at' $null)
         if($null -ne $started){$elapsed=[Math]::Max(0,([DateTimeOffset]::UtcNow-[DateTimeOffset]::FromUnixTimeSeconds([long]$started)).TotalSeconds);$card.FindName('Elapsed').Text='已用 '+(Format-UiDuration $elapsed)}
     }
     $buttons=$card.FindName('Buttons')
@@ -165,8 +173,26 @@ function New-DesignTaskCard($Item,[string]$Kind,$History=$null) {
         [void]$buttons.Children.Add($detail)
         $stop=New-Object Windows.Controls.Button;$stop.Content='停止并保留进度';$stop.Style=$Window.FindResource('ButtonOutline');$stop.Margin='12,0,0,0';$stop.IsEnabled=$status -ne 'stopping'
         $stop.Add_Click({try{[void](Start-QueueCall @{action='stop';id=$id})}catch{$QueueStatusText.Text=$_.Exception.Message}}.GetNewClosure());[void]$buttons.Children.Add($stop)
+    }elseif($status -eq 'completed'){
+        $result=Get-JsonProperty $Item 'outputs' $null
+        $file=@('comparison','final_mp4','final_mkv','final_media','chinese_srt' | ForEach-Object {
+            $candidate=[string](Get-JsonProperty $result $_ '')
+            if ($candidate -and [IO.Path]::GetExtension($candidate) -in @('.mp4','.mkv','.srt')) { $candidate }
+        }) | Select-Object -First 1
+        $open=New-Object Windows.Controls.Button
+        $open.Content='打开成品';$open.Style=$Window.FindResource('ButtonOutline')
+        $open.ToolTip=$file
+        $open.Add_Click({
+            try {
+                if (-not [IO.File]::Exists($file)) { throw 'missing' }
+                Start-Process -FilePath $file -ErrorAction Stop
+            } catch { $open.Content='请检查文件或默认程序' }
+        }.GetNewClosure())
+        [void]$buttons.Children.Add($open)
     }elseif(-not $waiting){
         $resume=New-Object Windows.Controls.Button;$resume.Content='继续处理  →';$resume.Style=$Window.FindResource('Primary')
+        if ($status -eq 'blocked') { $resume.Content='核对后继续' }
+        if (Get-JsonProperty $History 'Mp4RetrySource' '') { $resume.Content='只补 MP4' }
         if($null -ne $History){$entry=$History;$resume.Add_Click({$TaskHistoryGrid.SelectedItem=$entry;$ResumeTaskButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))}.GetNewClosure())}
         else{$id=[string]$Item.id;$resume.Add_Click({$QueueGrid.SelectedItem=@($QueueGrid.ItemsSource|Where-Object{$_.id -eq $id})|Select-Object -First 1;$ResumeQueueItemButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))}.GetNewClosure())}
         [void]$buttons.Children.Add($resume)
@@ -177,23 +203,35 @@ function New-DesignTaskCard($Item,[string]$Kind,$History=$null) {
 function Update-DesignTaskCards {
     if($null -eq $Window.FindName('ActiveTasksHost')){return}
     $activeHost=$Window.FindName('ActiveTasksHost');$waitingHost=$Window.FindName('WaitingTasksHost');$recoverHost=$Window.FindName('RecoverTasksHost')
-    $activeHost.Children.Clear();$waitingHost.Children.Clear();$recoverHost.Children.Clear()
+    $doneHost=$Window.FindName('BatchDoneHost')
+    $activeHost.Children.Clear();$waitingHost.Children.Clear();$recoverHost.Children.Clear();$doneHost.Children.Clear()
     $queue=Get-Variable QueueSnapshot -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     $items=@();if($null -ne $queue){$items=@($queue.items)}
     foreach($item in $items){
-        $kind=switch([string]$item.status){ {$_ -in @('starting','running','stopping')} {'active'} 'queued' {'waiting'} {$_ -in @('paused','stopped','failed','interrupted')} {'recover'} default {'skip'} }
+        $kind=switch([string]$item.status){ {$_ -in @('starting','running','stopping')} {'active'} 'queued' {'waiting'} {$_ -in @('paused','stopped','failed','interrupted','blocked')} {'recover'} default {'skip'} }
         if (Test-QueueItemPaused $item) { $kind='recover' }
         if($kind -eq 'skip'){continue}
         $hostPanel=switch($kind){'active'{$activeHost}'waiting'{$waitingHost}default{$recoverHost}}
         [void]$hostPanel.Children.Add((New-DesignTaskCard $item $kind))
     }
+    foreach($item in @(Get-RecentBatch $queue | Where-Object status -eq 'completed')){
+        [void]$doneHost.Children.Add((New-DesignTaskCard $item 'completed'))
+    }
+    $Window.FindName('BatchDoneHeader').Visibility=$(if($doneHost.Children.Count){'Visible'}else{'Collapsed'})
     $queuedPaths=@($items|ForEach-Object{[string]$_.request_path})
     foreach($entry in @($TaskHistoryGrid.ItemsSource)){
+        $retrySource = Get-JsonProperty $entry 'Mp4RetrySource' ''
+        if ($retrySource) {
+            if (-not @($items | Where-Object { $_.mode -eq 'media_repackage' -and $_.source -eq $retrySource }).Count) {
+                [void]$recoverHost.Children.Add((New-DesignTaskCard $null 'recover' $entry))
+            }
+            continue
+        }
         if($null -ne $entry -and $entry.CanResume -and $entry.RequestPath -notin $queuedPaths -and ($entry.StatusLabel -match '失败|可恢复|无运行记录' -or $entry.StatusLabel -notmatch '通过|完成|运行中')){
             [void]$recoverHost.Children.Add((New-DesignTaskCard $null 'recover' $entry))
         }
     }
-    $hasAny=($activeHost.Children.Count+$waitingHost.Children.Count+$recoverHost.Children.Count) -gt 0
+    $hasAny=($activeHost.Children.Count+$waitingHost.Children.Count+$recoverHost.Children.Count+$doneHost.Children.Count) -gt 0
     $Window.FindName('TaskEmptyText').Visibility=$(if($hasAny){'Collapsed'}else{'Visible'})
     $Window.FindName('WaitingSectionHeader').Visibility=$(if($waitingHost.Children.Count){'Visible'}else{'Collapsed'})
     $Window.FindName('RecoverSectionHeader').Visibility=$(if($recoverHost.Children.Count){'Visible'}else{'Collapsed'})
@@ -319,7 +357,7 @@ function Initialize-Design {
     $Window.FindName('SettingsButton').Add_Click({$Window.FindName('SettingsOverlay').Visibility='Visible'})
     $Window.FindName('ProviderSettingsButton').Add_Click({$Window.FindName('SettingsOverlay').Visibility='Visible'})
     $Window.FindName('CloseSettingsButton').Add_Click({$Window.FindName('SettingsOverlay').Visibility='Collapsed'})
-    $OutputDirectoryBox.Add_TextChanged({$label=$Window.FindName('OutputFolderLabel');$label.Text=$(if($OutputDirectoryBox.Text -eq $script:DefaultOutputDirectory){'成品文件夹'}else{Split-Path -Leaf $OutputDirectoryBox.Text});$label.ToolTip=$OutputDirectoryBox.Text})
+    $OutputDirectoryBox.Add_TextChanged({$label=$Window.FindName('OutputFolderLabel');$label.Text=$(if($OutputDirectoryBox.Text -eq $script:DefaultOutputDirectory){'成品文件夹'}else{Split-Path -Leaf $OutputDirectoryBox.Text});$label.ToolTip=$OutputDirectoryBox.Text;Update-StorageHint})
     $ProviderBox.Add_SelectionChanged({$Window.FindName('ProviderSettingsButton').Content='翻译服务  ·  '+[string]$ProviderBox.SelectedItem.Tag+'  ›'})
     $Window.FindName('RecentPlayButton').Add_Click({if($script:RecentDesignMedia -and [IO.File]::Exists($script:RecentDesignMedia)){Start-Process -FilePath $script:RecentDesignMedia}})
     $script:RecentDesignMedia=''

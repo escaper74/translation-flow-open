@@ -18,6 +18,7 @@ from translation_flow.translation.api_providers import (
 from translation_flow.translation.pipeline import _chat_with_retries, cache_namespace, run_translation
 from translation_flow.translation.profiles import get_profile
 from translation_flow.translation.provider import (
+    ProviderAuthenticationError, ProviderQuotaExceeded,
     DeepSeekProvider, FatalProviderError, RetryableProviderError,
 )
 from translation_flow.translation.cli import main as cli_main
@@ -67,7 +68,24 @@ class AdapterTests(unittest.TestCase):
     def call(self, provider):
         return provider.chat(self.messages, model=provider.default_model, temperature=0.25, json_output=True)
 
-    def test_six_providers_use_expected_protocol_and_never_embed_key_in_body(self):
+    def test_new_china_endpoints_are_bound_to_their_official_service(self):
+        endpoints = {
+            "zhipu": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+            "siliconflow": "https://api.siliconflow.cn/v1/chat/completions",
+        }
+        for name, url in endpoints.items():
+            with self.subTest(provider=name):
+                self.assertIn(name, API_PROVIDERS)
+                self.assertEqual(resolve_endpoint(name).url, url)
+                provider, requests = self.provider(name, max_output_tokens=4096)
+                self.assertEqual(self.call(provider), "正常")
+                self.assertEqual(requests[0].full_url, url)
+                self.assertEqual(json.loads(requests[0].data)["max_tokens"], 4096)
+                self.assertIn(url, provider.cache_identity)
+        with self.assertRaises(ValueError):
+            resolve_endpoint("zhipu", "siliconflow")
+
+    def test_providers_use_expected_protocol_and_never_embed_key_in_body(self):
         for name in API_PROVIDERS:
             with self.subTest(provider=name):
                 provider, requests = self.provider(name)
@@ -115,7 +133,9 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual("第一第二", self.call(provider))
 
     def test_refusals_truncation_and_tool_outputs_stop_without_returning_partial(self):
-        for name in ("qwen", "kimi", "gemini"):
+        for name in API_PROVIDERS[1:]:
+            if resolve_endpoint(name).protocol != "chat":
+                continue
             for reason in ("length", "content_filter", "content_filter: SAFETY", "tool_calls", None, "unknown"):
                 payload = envelope(name, "partial")
                 payload["choices"][0]["finish_reason"] = reason
@@ -149,10 +169,10 @@ class AdapterTests(unittest.TestCase):
                     self.call(self.provider(name, payload)[0])
 
     def test_http_failure_classes_redact_body_and_honor_quota(self):
-        cases = [(400, {}, FatalProviderError), (401, {}, FatalProviderError),
-                 (402, {}, FatalProviderError), (408, {}, RetryableProviderError),
+        cases = [(400, {}, FatalProviderError), (401, {}, ProviderAuthenticationError),
+                 (402, {}, ProviderQuotaExceeded), (408, {}, RetryableProviderError),
                  (429, {}, RetryableProviderError), (529, {}, RetryableProviderError),
-                 (429, {"details": {"error_code": "enforced_spend_limit_reached"}}, FatalProviderError)]
+                 (429, {"details": {"error_code": "enforced_spend_limit_reached"}}, ProviderQuotaExceeded)]
         for code, error, error_class in cases:
             def opener(request, timeout):
                 body = json.dumps({"error": error | {"message": "secret-fixture and private source text"}}).encode()
@@ -165,12 +185,48 @@ class AdapterTests(unittest.TestCase):
             if error_class is RetryableProviderError:
                 self.assertEqual(12, caught.exception.retry_after_seconds)
 
+    def test_api_timeouts_do_not_repeat_requests_of_unknown_billing_status(self):
+        for exc in (TimeoutError("private response"), urllib.error.URLError(TimeoutError("private response"))):
+            opener = mock.Mock(side_effect=exc)
+            provider = create_api_provider("qwen", "fixture", model="explicit", opener=opener)
+            with self.subTest(exc=type(exc)), mock.patch("translation_flow.translation.pipeline.time.sleep"):
+                with self.assertRaisesRegex(FatalProviderError, "请求超时，可能已计费，请先核对用量再继续") as caught:
+                    _chat_with_retries(provider, self.messages, model="explicit", temperature=0.25, retries=3)
+                self.assertNotIn("private response", str(caught.exception))
+                opener.assert_called_once()
+
+    def test_account_and_model_errors_are_distinct_from_temporary_throttling(self):
+        cases = [
+            ("zhipu", 401, "1003", FatalProviderError, "API Key"),
+            ("zhipu", 403, "1220", FatalProviderError, "access denied"),
+            ("zhipu", 429, "1113", FatalProviderError, "quota/balance"),
+            ("zhipu", 429, 1308, FatalProviderError, "quota/balance"),
+            ("zhipu", 429, "1311", FatalProviderError, "access denied"),
+            ("zhipu", 429, "1302", RetryableProviderError, "temporary"),
+            ("zhipu", 429, 1305, RetryableProviderError, "temporary"),
+            ("siliconflow", 401, None, FatalProviderError, "API Key"),
+            ("siliconflow", 402, None, FatalProviderError, "quota/balance"),
+            ("siliconflow", 403, None, FatalProviderError, "access denied"),
+            ("siliconflow", 429, None, RetryableProviderError, "temporary"),
+        ]
+        for name, status, code, failure, message in cases:
+            body = {"code": code, "message": "private response"}
+            if name == "zhipu":
+                body = {"error": body}
+            opener = mock.Mock(side_effect=urllib.error.HTTPError(
+                "unused", status, "secret", {}, io.BytesIO(json.dumps(body).encode())))
+            provider = create_api_provider(name, "fixture", model="explicit", opener=opener)
+            with self.subTest(name=name, code=code, status=status):
+                with self.assertRaisesRegex(failure, message) as caught:
+                    self.call(provider)
+                self.assertNotIn("private response", str(caught.exception))
+
     def test_qwen_allocation_quota_is_transient_but_openai_quota_is_balance(self):
         def opener(request, timeout):
             raise urllib.error.HTTPError(request.full_url, 429, "quota", {"Retry-After": "3"}, io.BytesIO(
                 b'{"error":{"code":"insufficient_quota","type":"Throttling.AllocationQuota"}}'
             ))
-        for name, failure in (("qwen", RetryableProviderError), ("openai", FatalProviderError)):
+        for name, failure in (("qwen", RetryableProviderError), ("openai", ProviderQuotaExceeded)):
             with self.subTest(provider=name), self.assertRaises(failure):
                 self.call(create_api_provider(name, "key", model="explicit-model", opener=opener))
 
@@ -194,7 +250,7 @@ class AdapterTests(unittest.TestCase):
             return cache_namespace(Path("cache"), profile=get_profile("normal"), provider=provider,
                                    model=model or provider.default_model, source_digest="source", pipeline_options={})
         all_paths = {namespace(self.provider(name)[0]) for name in API_PROVIDERS}
-        self.assertEqual(6, len(all_paths))
+        self.assertEqual(len(API_PROVIDERS), len(all_paths))
         provider, _ = self.provider("qwen")
         other_key = create_api_provider("qwen", "different-key", model=provider.default_model)
         self.assertEqual(namespace(provider), namespace(other_key))
@@ -218,7 +274,7 @@ class PipelineApiTests(unittest.TestCase):
                 self.assertEqual(2, provider.chat.call_count)
                 sleep.assert_called_once_with(expected)
 
-    def test_all_six_use_existing_context_two_lanes_polish_and_valid_srt(self):
+    def test_all_providers_use_existing_context_two_lanes_polish_and_valid_srt(self):
         for name in API_PROVIDERS:
             with self.subTest(provider=name), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -308,6 +364,8 @@ class ApiCliTests(unittest.TestCase):
             ["--provider", "openai", "--model", "explicit-model", "--consent-subtitle-text-to-deepseek"],
             ["--provider", "qwen", "--model", "explicit-model", "--consent-subtitle-text-to-provider", "kimi"],
             ["--provider", "gemini", "--model", "explicit-model"],
+            ["--provider", "zhipu", "--model", "explicit", "--consent-subtitle-text-to-provider", "siliconflow"],
+            ["--provider", "siliconflow", "--model", "explicit", "--consent-subtitle-text-to-provider", "zhipu"],
             ["--provider", "openai", "--consent-subtitle-text-to-provider", "openai"],
             ["--provider", "anthropic", "--model", "explicit-model", "--endpoint-profile", "qwen-cn", "--consent-subtitle-text-to-provider", "anthropic"],
         ]

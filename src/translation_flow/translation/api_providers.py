@@ -19,7 +19,7 @@ from translation_flow.contracts import DEFAULT_DEEPSEEK_MODEL, SUPPORTED_DEEPSEE
 
 from .provider import (
     DeepSeekProvider, FatalProviderError, Message, RetryableProviderError,
-    TranslationProvider,
+    TranslationProvider, ProviderAuthenticationError, ProviderQuotaExceeded,
 )
 
 
@@ -41,10 +41,13 @@ ENDPOINTS = {
     "openai": ApiEndpoint("openai", "responses", "https://api.openai.com/v1/responses"),
     "anthropic": ApiEndpoint("anthropic", "messages", "https://api.anthropic.com/v1/messages"),
     "gemini": ApiEndpoint("gemini", "chat", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+    "zhipu": ApiEndpoint("zhipu", "chat", "https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+    "siliconflow": ApiEndpoint("siliconflow", "chat", "https://api.siliconflow.cn/v1/chat/completions"),
 }
 DEFAULT_ENDPOINTS = {
     "deepseek": "deepseek", "qwen": "qwen-cn", "kimi": "kimi-cn",
     "openai": "openai", "anthropic": "anthropic", "gemini": "gemini",
+    "zhipu": "zhipu", "siliconflow": "siliconflow",
 }
 API_PROVIDERS = tuple(DEFAULT_ENDPOINTS)
 
@@ -146,8 +149,17 @@ class HttpApiProvider:
             # do not transfer OpenAI's balance semantics to every compatible API.
             quota = quota or (self.provider_id == "openai" and "insufficient_quota" in codes)
             diagnostic = f"{self.provider_id} HTTP {exc.code}"
-            if quota:
-                raise FatalProviderError(diagnostic + ": account quota/balance exhausted; not retried") from None
+            # Zhipu uses 429 for both throttling (1302/1305) and account issues.
+            # https://docs.bigmodel.cn/cn/api/api-code
+            zhipu_code = str(error.get("code")) if self.provider_id == "zhipu" and isinstance(error, dict) else ""
+            if exc.code == 402 or quota or zhipu_code in {
+                "1113", "1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321",
+            }:
+                raise ProviderQuotaExceeded(f"账户余额不足或已达额度上限，请核对账户用量后继续。（{diagnostic}, quota/balance）") from None
+            if exc.code == 401:
+                raise ProviderAuthenticationError(f"认证失败，请检查所选服务的 API Key。（{diagnostic}）") from None
+            if exc.code == 403 or zhipu_code in {"1309", "1311", "1313", "1314", "1315"}:
+                raise FatalProviderError(f"请检查账户状态和模型权限。（{diagnostic}, account or model access denied）") from None
             if exc.code in (408, 429) or 500 <= exc.code < 600:
                 failure = RetryableProviderError(diagnostic + ": temporary service failure")
                 retry_after = (exc.headers or {}).get("Retry-After", "")
@@ -158,7 +170,10 @@ class HttpApiProvider:
                     failure.retry_after_seconds = delay
                 raise failure from None
             raise FatalProviderError(diagnostic + ": check credentials, endpoint and model parameters") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+        except OSError as exc:
+            # A response timeout can follow a successful, billable request.
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise FatalProviderError(f"{self.provider_id} 请求超时，可能已计费，请先核对用量再继续。") from None
             raise RetryableProviderError(f"{self.provider_id} network request failed") from None
         except (ValueError, UnicodeError):
             raise RetryableProviderError(f"{self.provider_id} returned an invalid JSON envelope") from None

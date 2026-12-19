@@ -11,6 +11,8 @@ function Get-TranslationEndpoints([string]$ProviderId) {
         "openai" { return @([pscustomobject]@{ Tag="openai"; Label="官方"; Host="api.openai.com" }) }
         "anthropic" { return @([pscustomobject]@{ Tag="anthropic"; Label="官方"; Host="api.anthropic.com" }) }
         "gemini" { return @([pscustomobject]@{ Tag="gemini"; Label="官方"; Host="generativelanguage.googleapis.com" }) }
+        "zhipu" { return @([pscustomobject]@{ Tag="zhipu"; Label="中国内地"; Host="open.bigmodel.cn" }) }
+        "siliconflow" { return @([pscustomobject]@{ Tag="siliconflow"; Label="中国内地"; Host="api.siliconflow.cn" }) }
         default { return @() }
     }
 }
@@ -52,7 +54,7 @@ function Request-TranslationFlowCancellation([string]$RequestPath) {
     $validMode = ($mode -eq "translation" -and $recordRoot -eq ".translation-flow") -or
         ($mode -eq "srt_translation" -and $recordRoot -eq ".srt-translation")
     if ([IO.Path]::GetFileName($path) -ne "request.json" -or -not $validMode -or
-        [string]$request.provider.id -notin @("codex","deepseek","qwen","kimi","openai","anthropic","gemini") -or
+        ([string]$request.provider.id -notin @("codex","deepseek") -and -not (Get-TranslationEndpoints $request.provider.id)) -or
         [IO.Path]::GetFileName($directory) -ne [string]$request.job_id -or
         [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($directory))) -ne [IO.Path]::GetFullPath([string]$request.output_dir)) {
         throw "只能停止当前正式字幕任务。"

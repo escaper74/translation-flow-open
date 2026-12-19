@@ -12,7 +12,7 @@ from .asr import AsrPipeline, ToolPaths, load_completed_asr
 from .cancellation import CancellableProvider, StopAwareEvents, check_cancelled
 from .contracts import ApiProviderRequest, JobRequest
 from .events import EventEmitter
-from .packaging import MkvSoftSubtitlePackager, validate_completed_mkv
+from .packaging import MkvSoftSubtitlePackager, package_original, validate_completed_mkv
 from .runtime import DEFAULT_TOOL_ROOT, tool_root as resolve_tool_root
 from .srt import SubtitleCue, parse_srt, subtitle_digest, validate_timeline
 from .translation import create_deepseek_provider, run_translation
@@ -184,6 +184,9 @@ class TranslationFlowRunner:
 
     def _translation_progress(self, item: dict[str, Any]) -> None:
         event = str(item.get("event", "translation_progress"))
+        if event == "provider_retry":
+            self.events.emit(**item)
+            return
         if item.get("stage") == "source_review":
             if event == "warning":
                 self.events.emit("warning", stage="source_review", code=item.get("code", "SOURCE_REVIEW"),
@@ -221,6 +224,7 @@ class TranslationFlowRunner:
             stage_percent=stage_percent,
             overall_percent=overall,
             detail=detail,
+            **{key: item[key] for key in ("completed_units", "total_units", "unit") if key in item},
         )
 
     def run(self) -> dict[str, Any]:
@@ -346,7 +350,9 @@ class TranslationFlowRunner:
                 )
             provider = CancellableProvider(provider, self.cancel_requested)
             self.events.emit("stage_started", stage="preflight", overall_percent=47)
-            provider.check_connection()
+            from .translation.pipeline import retry_request
+            retry_request(provider, provider.check_connection, retries=3,
+                          stage="preflight", progress_callback=self._translation_progress)
             self.events.emit("stage_completed", stage="preflight", overall_percent=48)
             self.events.emit("stage_started", stage="source_review", overall_percent=48)
             prepare = self.source_preparer or prepare_text_checked_source
@@ -374,6 +380,7 @@ class TranslationFlowRunner:
                 self.request.provider.model,
                 self._translation_progress,
                 concurrency=2,
+                **({"profile_override": self.request.prompt} if self.request.prompt else {}),
             )
         chinese_cues = parse_srt(chinese_srt)
         self.check_cancelled()
@@ -397,9 +404,8 @@ class TranslationFlowRunner:
         if package_checkpoint:
             self.events.emit("stage_completed", stage="packaging", resumed=True, overall_percent=97)
         else:
-            self.packager_factory(tools.ffmpeg, tools.ffprobe).package(
-                self.request.input_video, chinese_srt, final_mkv, technical_report, emit=self.events,
-            )
+            package_original(self.packager_factory(tools.ffmpeg, tools.ffprobe), self.request.input_video,
+                             chinese_srt, final_mkv, technical_report, self.events, self.cancel_requested)
             if api_config:
                 validate_completed_mkv(final_mkv, technical_report, self.request.input_video, chinese_srt)
         self.events.emit("artifact_ready", kind="final_mkv", path=str(final_mkv))

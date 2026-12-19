@@ -3,7 +3,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .translation.profiles import TranslationProfile
 
 
 SCHEMA_VERSION = 1
@@ -115,6 +118,7 @@ class JobRequest:
     additional_mp4: bool = False
     asr_a_model: str = "large-v3"
     asr_mode: str = "a_c"
+    prompt: TranslationProfile | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "JobRequest":
@@ -127,6 +131,11 @@ class JobRequest:
         profile_id = str(value.get("profile_id", "")).strip()
         if profile_id not in SUPPORTED_PROFILES:
             raise ValueError(f"不支持的翻译模式：{profile_id}")
+        prompt = None
+        if value.get("prompt") is not None:
+            from .translation.profiles import TranslationProfile
+            prompt = TranslationProfile.from_snapshot(profile_id, value["prompt"])
+            profile_id = prompt.profile_id
         input_text = str(value.get("input_video", "")).strip()
         output_text = str(value.get("output_dir", "")).strip()
         if not input_text:
@@ -165,4 +174,5 @@ class JobRequest:
             additional_mp4=delivery.get("additional_mp4", False),
             asr_a_model=asr_a_model,
             asr_mode=asr_mode,
+            prompt=prompt,
         )

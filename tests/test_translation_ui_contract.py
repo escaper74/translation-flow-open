@@ -9,6 +9,8 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from tests import HIDDEN_WPF_FIXTURE
+
 
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "src/desktop" / "Start-TranslationFlow.ps1"
@@ -672,6 +674,23 @@ class FormalTranslationUiContractTests(unittest.TestCase):
             self.assertNotIn("unexpected", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "PowerShell contract is Windows-only")
+    def test_picture_restart_failure_takes_precedence_over_parallel_stage_and_numeric_codes(self):
+        result = self._powershell(
+            f". '{SUMMARY}';@('第 7 段已自动重试 1 次，仍未完成。Jasna 超时，退出码 401',"
+            "'本地程序退出码 503','后台进程异常退出（退出码 7），已自动重启 1 次仍未完成。',"
+            "'HTTP 503','HTTP 401')|ForEach-Object{Get-UiFailureGuidance $_ 'polish' '精修'}|ConvertTo-Json -Compress"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        picture, local, worker, network, auth = json.loads(result.stdout)
+        self.assertIn("第 7 段", picture["title"])
+        self.assertIn("重试 1 次", picture["summary"])
+        self.assertIn("继续", picture["next_step"])
+        self.assertNotIn("翻译服务", local["title"])
+        self.assertIn("后台", worker["title"])
+        self.assertIn("翻译服务", network["title"])
+        self.assertIn("API Key", auth["title"])
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell contract is Windows-only")
     def test_codex_failure_guidance_does_not_request_api_key(self) -> None:
         result = self._powershell(
             f". '{SUMMARY}';@('Codex 登录失效','Codex 额度不足','Codex 任务取消')|"
@@ -708,7 +727,7 @@ class FormalTranslationUiContractTests(unittest.TestCase):
             (job / "job.result.json").write_text(json.dumps({
                 "technical_validation": {"status": "passed"},
             }), encoding="utf-8")
-            injection = r'''
+            injection = HIDDEN_WPF_FIXTURE + r'''
 $script:UiTestResult = $null
 $script:UiTestStarted = [DateTime]::UtcNow
 $script:UiTestTimer = New-Object System.Windows.Threading.DispatcherTimer

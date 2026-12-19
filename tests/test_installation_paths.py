@@ -22,11 +22,12 @@ class InstallationPathTests(unittest.TestCase):
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
         env["TRANSLATION_FLOW_PYTHON"] = sys.executable
+        env["PYTHONIOENCODING"] = "utf-8"
         entry = ROOT / "scripts/python.cmd"
         with tempfile.TemporaryDirectory(prefix="source entry ") as raw:
             command = "from translation_flow.runtime import PROJECT_ROOT; print(PROJECT_ROOT)"
             result = subprocess.run(["cmd.exe", "/d", "/c", str(entry), "-c", command],
-                                    cwd=raw, env=env, capture_output=True, text=True, timeout=15)
+                                    cwd=raw, env=env, capture_output=True, text=True, encoding="utf-8", timeout=15)
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(ROOT, Path(result.stdout.strip()))
             result = subprocess.run(["cmd.exe", "/d", "/c", str(entry), "-c", "raise SystemExit(17)"],

@@ -124,19 +124,26 @@ namespace TranslationFlow
 
         public void StartReadiness(string pythonPath, string workingDirectory, string mode,
                                    string provider, string model, string endpoint, string tokenCap,
-                                   string toolRoot, string apiKey, string jasnaPath, string asrModel, string outputDirectory, string asrMode = "a_c")
+                                   string toolRoot, string apiKey, string jasnaPath, string asrModel, string outputDirectory, string asrMode = "a_c", bool localOnly = false)
         {
-            string args = "-m translation_flow.desktop_access --check --probe --mode " + QuoteArgument(mode)
+            string action = localOnly ? "--support" : "--check --probe --watch-window";
+            string args = "-m translation_flow.desktop_access " + action + " --mode " + QuoteArgument(mode)
                 + " --provider " + QuoteArgument(provider) + " --model " + QuoteArgument(model);
             if (!String.IsNullOrWhiteSpace(endpoint)) args += " --endpoint " + QuoteArgument(endpoint);
             if (!String.IsNullOrWhiteSpace(tokenCap)) args += " --max-output-tokens " + QuoteArgument(tokenCap);
             args += " --jasna " + QuoteArgument(jasnaPath) + " --asr-a-model " + QuoteArgument(asrModel);
             args += " --asr-mode " + QuoteArgument(asrMode);
             args += " --output-dir " + QuoteArgument(outputDirectory);
-            StartCommand(pythonPath, workingDirectory, args, apiKey, toolRoot);
+            StartCommand(pythonPath, workingDirectory, args, localOnly ? "" : apiKey, toolRoot, true);
         }
 
-        private void StartCommand(string pythonPath, string workingDirectory, string arguments, string apiKey, string toolRoot = "")
+        public void CancelReadiness()
+        {
+            if (process != null && process.StartInfo.RedirectStandardInput && !process.HasExited)
+                process.StandardInput.Close();
+        }
+
+        private void StartCommand(string pythonPath, string workingDirectory, string arguments, string apiKey, string toolRoot = "", bool watchWindow = false)
         {
             if (process != null)
                 throw new InvalidOperationException("This bridge has already started a child process.");
@@ -146,6 +153,7 @@ namespace TranslationFlow
             startInfo.WorkingDirectory = workingDirectory;
             startInfo.UseShellExecute = false;
             startInfo.CreateNoWindow = true;
+            startInfo.RedirectStandardInput = watchWindow;
             startInfo.RedirectStandardOutput = true;
             startInfo.RedirectStandardError = true;
             startInfo.StandardOutputEncoding = new UTF8Encoding(false);
@@ -230,7 +238,7 @@ function Start-TranslationFlowBackend {
     if ($BackendModule -notin @("media_planning.cli", "full_workflow.picture_cli", "video_enhancement.cli") -and [IO.File]::Exists($RequestPath)) {
         $request = [IO.File]::ReadAllText($RequestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
         $providerId = [string]$request.provider.id
-        if ($providerId -notin @("deepseek", "codex", "qwen", "kimi", "openai", "anthropic", "gemini")) { throw "不支持的翻译方式：$providerId" }
+        if ($providerId -notin @("deepseek", "codex", "qwen", "kimi", "openai", "anthropic", "gemini", "zhipu", "siliconflow")) { throw "不支持的翻译方式：$providerId" }
     }
     if (
         [string]::IsNullOrWhiteSpace($ApiKey) -and

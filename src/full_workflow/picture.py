@@ -5,15 +5,17 @@ from pathlib import Path
 from typing import Mapping
 
 from final_mux import FinalMuxConfig, FinalMuxWorkflow
+from final_mux.workflow import validate_published_size
 from jasna_picture import PictureWorkflowConfig, run_picture_workflow
 from translation_flow.cancellation import check_cancelled
 from translation_flow.contracts import _JOB_ID
 from translation_flow.events import EventEmitter
+from translation_flow.local_recovery import retry_reporter
 from translation_flow.runtime import tool_root, jasna_path, acceptance_report
 from translation_flow.runner import _safe_stem
 from translation_flow.subtitle_detection import sidecars
 from .contracts import FullWorkflowGates
-from .runner import _load_json, _write_json, _same_decimal, validate_picture_result, picture_progress_payload
+from .runner import _load_json, _write_json, _same_decimal, validate_picture_result, picture_progress_reporter, run_final_mux
 
 
 @dataclass(frozen=True)
@@ -106,12 +108,12 @@ class PictureRunner:
         self.events.emit('job_started', workflow_mode='picture_only', input_video=str(self.request.input_video))
         check_cancelled(self.stopped)
         self.events.emit('stage_started', stage='picture_workflow', overall_percent=1, detail='正在去马。')
+        progress = picture_progress_reporter(self.events, picture_only=True)
         picture = self.picture_runner(self.picture_config, confirm_gpu_ready=True,
                                       confirm_gate_viewed=self.request.gates.picture_and_mux_30m_human_accepted,
                                       mirror_output=False, cancelled=self.stopped,
-                                      on_progress=lambda done, total: self.events.emit(
-                                          'stage_progress', stage='picture_workflow', overall_percent=round(85*done/total, 1),
-                                          **picture_progress_payload(done, total)))
+                                      on_progress=progress, on_frame_progress=progress,
+                                      on_retry=retry_reporter(self.events))
         picture = validate_picture_result(picture, self.request.input_video, self.picture_config.output)
         self.events.emit('stage_completed', stage='picture_workflow', overall_percent=86, reused=bool(picture.get('reused')))
         check_cancelled(self.stopped)
@@ -124,7 +126,9 @@ class PictureRunner:
         if reused:
             report = _load_json(config.report_path, '去马封装报告')
         else:
-            report = self.mux_factory(self.ffmpeg, self.ffprobe).run(config)
+            workflow = self.mux_factory(self.ffmpeg, self.ffprobe)
+            report = run_final_mux(workflow, config, self.events, self.stopped)
+            reused = bool(report.get("recovered_report"))
         lineage = report.get('input_lineage', {})
         checks = report.get('technical_validation', {}).get('checks', {})
         if (report.get('status') != 'technical_checks_passed' or not config.output.is_file()
@@ -135,6 +139,7 @@ class PictureRunner:
             or report.get('seam_positions_seconds') != [float(s) for s in config.seam_positions_seconds]
             or not checks or not all(value is True for value in checks.values())):
             raise ValueError('去马成品或封装报告不完整，保留检查点。')
+        validate_published_size(report, config.output)
         self.events.emit('stage_completed', stage='final_mux', overall_percent=100, reused=reused)
         result = dict(status='technical_checks_passed', workflow_mode='picture_only',
                       outputs=dict(final_media=str(self.output), technical_report=str(config.report_path)),
