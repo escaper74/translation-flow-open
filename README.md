@@ -7,7 +7,8 @@
   <a href="#rtx-4080-laptop-处理时间参考">处理时间</a> ·
   <a href="#开始使用">开始使用</a> ·
   <a href="WORKFLOW.md#新机器安装">安装指南</a> ·
-  <a href="#使用说明">使用说明</a>
+  <a href="#使用说明">使用说明</a> ·
+  <a href="#许可证">MIT + NO CLAUDE</a>
 </p>
 
 ![2026.11.05 版首页：翻译、画面、美颜与单独超分入口](docs/images/home.png)
@@ -232,4 +233,8 @@ Jasna 首次使用需要为本机显卡生成引擎，并完成样片检查。�
 
 ---
 
-[Apache-2.0](LICENSE) · 第三方工具、模型及引用代码的许可见[第三方声明](THIRD_PARTY_NOTICES.txt)。
+## 许可证
+
+本项目的原创代码、文档和自制插图采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。这是一份基于 MIT 的源码可用许可。第 2 条排除了 Anthropic、其关联方及条款列明的其他主体。独立用户为自身目的选择工具的权利见第 2(c) 条。
+
+已发布的 [v2026.12.19 仍适用 Apache-2.0](https://github.com/escaper74/translation-flow-open/blob/v2026.12.19/LICENSE)。第三方工具、模型及引用代码沿用各自的许可，详见[第三方声明](THIRD_PARTY_NOTICES.txt)。

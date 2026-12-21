@@ -1,8 +1,10 @@
 Third-party inventory for source publication preparation — 2026-10-04
 
-Unless otherwise noted, this project's code, documentation and project-generated
-desktop artwork are licensed under Apache-2.0; see the root LICENSE. This inventory
-does not relicense third-party components or grant rights to a binary/model bundle.
+This project's original code, documentation and project-generated artwork are
+licensed under MIT + NO CLAUDE (LicenseRef-MITNC-1.0). See the root LICENSE.
+Earlier Apache-2.0 grants, including the one for v2026.12.19, remain in effect.
+This inventory does not relicense third-party components or grant rights to a
+binary/model bundle.
 Preserve each component's actual license/NOTICE files when distributing it.
 Model cards, wheel metadata and code licenses are different evidence sources.
 
@@ -18,13 +20,13 @@ GPUPixel (PixPark), Apache-2.0
   recorded; preserve the existing attribution and confirm provenance at release.
 
 Desktop artwork: src/desktop/assets/feature-art.png
-  Project-generated artwork, licensed under this project's Apache-2.0 license.
+  Project-generated artwork, covered by the root LICENSE.
   The original image is included unchanged.
 
 Application screenshot: docs/images/home.png
   Screenshot of this project's desktop home screen, showing an empty task list.
   Includes the project-generated artwork identified above and is covered by
-  the project's Apache-2.0 license. The captured image is included unchanged.
+  the root LICENSE. The captured image is included unchanged.
 
 Tests/fixtures
   The regression suite uses synthetic files and manually written dialogue to
@@ -164,8 +166,8 @@ OPTIONAL SUPER-RESOLUTION
 Lite uses the pinned Upscayl standalone NCNN/Vulkan distribution. NomosUni OTF
 Medium uses the original FP16 SRVGGNetCompact model by Philip Hofmann (Phhofm),
 licensed CC BY 4.0, with the compatible TNTwise/SPAN-ncnn-vulkan executable.
-The external executables carry their own AGPL-3.0 terms; they are not relabeled
-as Apache-2.0 project code. Model parameters and weights are used unchanged.
+The external executables retain their own AGPL-3.0 terms. Model parameters and
+weights are used unchanged.
 The installer retains upstream licenses and attribution alongside the downloads.
 Sources, fixed releases, and attribution: src/video_enhancement/THIRD_PARTY.txt.
 No model, native executable, DLL, CUDA wheel, or user credential is in this source

@@ -419,6 +419,8 @@ API Key 只在后台内存和本次子进程环境中。同一后台内暂停、
 
 ### 许可证
 
-本项目采用 Apache-2.0，完整条款见根级 `LICENSE`，授权范围包括本项目代码、文档及自行生成的首页插图；已有第三方版权和修改声明继续保留。外部 Jasna、FFmpeg、NVIDIA 组件和模型的许可需分别满足，不能用项目许可证覆盖。
+本项目的原创代码、文档和自制插图采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，SPDX 标识为 `LicenseRef-MITNC-1.0`。此前按 Apache-2.0 发布的版本（包括 `v2026.12.19`）保留原授权。
+
+保留第三方版权、许可和修改声明。GPUPixel 引用代码沿用 Apache-2.0。外部 Jasna、FFmpeg、NVIDIA 组件和模型的许可需分别满足。
 
 首页插图 `src/desktop/assets/feature-art.png` 由本项目生成，适用本项目许可证。第三方资源的具体归属见 `THIRD_PARTY_NOTICES.txt`。
